@@ -9,23 +9,15 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-// serveBus connects to the system or session bus, acquires BusName and
-// serves the same dispatch tree p2p uses. The connection is created with a
-// custom dbus.Handler so incoming method calls reach Gateway.invoke (which
-// owns polkit gating and arg handling) instead of godbus's reflection
-// exporter — one dispatch path for every transport.
+// serveBus connects to the system bus, acquires BusName and serves the same
+// dispatch tree p2p uses. The connection is created with a custom
+// dbus.Handler so incoming method calls reach Gateway.invoke (which owns
+// polkit gating and arg handling) instead of godbus's reflection exporter —
+// one dispatch path for every transport.
 func (g *Gateway) serveBus(ctx context.Context) error {
-	var (
-		conn *dbus.Conn
-		err  error
-	)
-	if g.opts.Mode == "session" {
-		conn, err = dbus.ConnectSessionBus(dbus.WithHandler(&gwHandler{g: g}))
-	} else {
-		conn, err = dbus.ConnectSystemBus(dbus.WithHandler(&gwHandler{g: g}))
-	}
+	conn, err := dbus.ConnectSystemBus(dbus.WithHandler(&gwHandler{g: g}))
 	if err != nil {
-		return fmt.Errorf("dbusapi: connect %s bus: %w", g.opts.Mode, err)
+		return fmt.Errorf("dbusapi: connect system bus: %w", err)
 	}
 	reply, err := conn.RequestName(BusName, dbus.NameFlagDoNotQueue)
 	if err != nil {
@@ -144,7 +136,7 @@ type polkitResult struct {
 
 // authorize polkit-gates one mutating call. Behavior:
 //
-//   - Polkit disabled (p2p/session default, or --polkit=off): allow.
+//   - Polkit disabled (the peer-to-peer transport, or --polkit=off): allow.
 //   - Polkit enabled (system mode, default on) but no bus connection or no
 //     sender (a p2p peer): allow — the socket permissions are the gate.
 //   - Otherwise resolve the caller's pid via org.freedesktop.DBus and ask

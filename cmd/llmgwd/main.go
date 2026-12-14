@@ -166,7 +166,7 @@ func main() {
 	aidDaily := flag.Int64("aid-daily-tokens", 0,
 		"daily in+out token limit for AID-only agent identities without a bound key (0=unlimited)")
 	dbusMode := flag.String("dbus", "",
-		"D-Bus management plane bus: \"system\" or \"session\" (empty = none)")
+		"serve the D-Bus management plane on the system bus: \"system\" (empty = none)")
 	dbusP2P := flag.String("dbus-p2p", "",
 		"unix socket path serving bus-less peer-to-peer D-Bus clients (e.g. /run/llmgw/manager.sock)")
 	dbusPolkit := flag.String("polkit", "",

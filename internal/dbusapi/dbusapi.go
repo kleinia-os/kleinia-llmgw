@@ -10,15 +10,14 @@
 //	io.kleinia.Usage1     read-only usage aggregates and recent rows
 //	io.kleinia.Quota1     QuotaWarning signal
 //
-// Three transports are supported. "--dbus=system" and "--dbus=session"
-// connect to a real bus daemon, request the well-known name and serve
-// through godbus's normal connection machinery (system mode polkit-gates
-// every method that changes state and TestSource, which spends upstream
-// quota). "--dbus-p2p=<path>" serves the same object tree over a plain unix
-// socket with no bus daemon at all — godbus v5 has no server-side SASL
-// responder, so p2p.go implements the D-Bus handshake itself and then
-// decodes/encodes the wire protocol directly. That mode is the test path
-// and the direct-connect path for local GUIs:
+// Two transports are supported. "--dbus=system" connects to the system bus,
+// requests the well-known name and serves through godbus's normal connection
+// machinery; polkit gates every method that changes state and TestSource,
+// which spends upstream quota. "--dbus-p2p=<path>" serves the same object
+// tree over a plain unix socket with no bus daemon at all — godbus v5 has no
+// server-side SASL responder, so p2p.go implements the D-Bus handshake itself
+// and then decodes/encodes the wire protocol directly. That mode is the test
+// path and the direct-connect path for local GUIs:
 //
 //	dbus.Connect("unix:path=/run/llmgw/manager.sock")
 //
@@ -80,15 +79,15 @@ const (
 
 // Options configures the D-Bus management plane.
 //
-// Mode is "system", "session", "p2p", "" or "off". A non-empty P2PPath
+// Mode is "system", "p2p", "" or "off". A non-empty P2PPath
 // serves bus-less peer-to-peer clients regardless of Mode, so "system" plus
 // a socket path runs both listeners concurrently.
 type Options struct {
-	Mode    string // "system" | "session" | "p2p" | "" | "off"
+	Mode    string // "system" | "p2p" | "" | "off"
 	P2PPath string // unix socket path for bus-less operation
 	// Polkit gates mutating methods via PolicyKit when Mode is "system".
-	// p2p and session modes never consult polkit (the flag is honored only
-	// in system mode); default it in the caller, e.g. on for system.
+	// The peer-to-peer socket never consults polkit: its file permissions
+	// are the gate. Default it in the caller, e.g. on for system.
 	Polkit bool
 
 	Store *store.Store
@@ -137,9 +136,9 @@ type Gateway struct {
 // New validates the options and builds a Gateway without starting any I/O.
 func New(opts Options) (*Gateway, error) {
 	switch opts.Mode {
-	case "", "off", "system", "session", "p2p":
+	case "", "off", "system", "p2p":
 	default:
-		return nil, fmt.Errorf("dbusapi: unknown mode %q (want system, session, p2p or off)", opts.Mode)
+		return nil, fmt.Errorf("dbusapi: unknown mode %q (want system, p2p or off)", opts.Mode)
 	}
 	if opts.Mode == "p2p" && opts.P2PPath == "" {
 		return nil, errors.New("dbusapi: mode p2p needs a socket path")
@@ -235,7 +234,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 	if g.opts.P2PPath != "" {
 		transports++
 	}
-	if g.opts.Mode == "system" || g.opts.Mode == "session" {
+	if g.opts.Mode == "system" {
 		transports++
 	}
 	// The count is in place before any transport can report.
@@ -246,7 +245,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 	if g.opts.P2PPath != "" {
 		start(func() error { return g.serveP2P(ctx) })
 	}
-	if g.opts.Mode == "system" || g.opts.Mode == "session" {
+	if g.opts.Mode == "system" {
 		start(func() error { return g.serveBus(ctx) })
 	}
 	go g.pollHealth(ctx)
