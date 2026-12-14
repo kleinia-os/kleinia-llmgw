@@ -12,6 +12,10 @@ sys.path.insert(0, os.path.join(
 from backend import (MockBackend, BackendError, SOURCE_TYPES,  # noqa: E402
                      SOURCE_TYPE_LABELS)
 
+# 2026-10-26T07:33:20Z：UTC 与本地（UTC+8）都在正午后——注入时钟的固定时刻，
+# 让依赖“日界”的用例在任意墙钟（含 00:00–03:00 UTC 跨界时段）下确定。
+FIXED_NOW = 1_793_000_000.0
+
 
 class BackendMockTest(unittest.TestCase):
     def setUp(self):
@@ -270,7 +274,7 @@ class BackendMockTest(unittest.TestCase):
         self.assertTrue(window)
         self.assertTrue(0 < pct <= 100)
 
-    # ---- Histogram / Stats（确定性新面） ------------------------------------
+    # ---- Histogram / Stats（确定性） ----------------------------------------
     def test_histogram_fixed_shape_totals(self):
         """固定 3 个 hour 桶（dimension="" 汇总），值确定。"""
         hist = self.b.histogram(24, "hour", "")
@@ -300,10 +304,25 @@ class BackendMockTest(unittest.TestCase):
         self.assertEqual(sum(b.requests for b in hist), total)
 
     def test_histogram_day_bucket_aggregates(self):
-        hist = self.b.histogram(24 * 7, "day", "")
+        # 注入正午时钟：种子与查询共用 now()，跨 UTC 日界跑套件也确定
+        b = MockBackend(live=False, clock=lambda: FIXED_NOW)
+        hist = b.histogram(24 * 7, "day", "")
         self.assertEqual(len(hist), 1)
         self.assertEqual(hist[0].requests, 40)
-        self.assertRegex(hist[0].label, r"^\d{4}-\d{2}-\d{2}T00:00:00Z$")
+        self.assertEqual(hist[0].label, "2026-10-26T00:00:00Z")
+        # 小时桶同样锚定注入时刻
+        hist = b.histogram(24, "hour", "")
+        self.assertEqual(hist[0].label, "2026-10-26T05:00:00Z")
+        self.assertEqual(hist[-1].label, "2026-10-26T07:00:00Z")
+
+    def test_clock_is_injectable(self):
+        b = MockBackend(live=False, clock=lambda: FIXED_NOW)
+        self.assertEqual(b.now(), FIXED_NOW)
+        rows, total = b.usage_logs(24, 0, 50)
+        self.assertEqual(total, 48)
+        self.assertTrue(all(r.ts <= FIXED_NOW for r in rows))
+        # 汇总窗口同样以注入时钟为基准
+        self.assertGreater(b.usage_summary(1).requests, 0)
 
     def test_histogram_other_dimensions(self):
         hist = self.b.histogram(24, "hour", "model_alias")
@@ -365,6 +384,28 @@ class BackendMockTest(unittest.TestCase):
         self.b.update_source(3, {"enabled": True})
         agg = self.b.alias_sources()
         self.assertEqual(agg["model-a"], ["hub-b", "primary"])
+
+    def test_alias_sources_sorts_case_insensitive(self):
+        # 大小写不敏感排序："Alpha" 排在 "beta" 之前
+        self.b.add_source({
+            "name": "case-src", "type": "openai",
+            "base_url": "https://c.example/v1",
+            "models": [{"alias": "zeta", "upstream": "zeta"},
+                       {"alias": "Alpha", "upstream": "Alpha"},
+                       {"alias": "beta", "upstream": "beta"}]})
+        agg = self.b.alias_sources()
+        self.assertEqual(list(agg), sorted(agg, key=str.casefold))
+        self.assertEqual(list(agg)[0], "Alpha")
+        self.assertEqual(list(agg)[-1], "zeta")
+
+    def test_usage_rows_carry_estimated(self):
+        rows, total = self.b.usage_logs(24, 0, 50)
+        flags = [r.estimated for r in rows]
+        self.assertIn(True, flags)
+        self.assertIn(False, flags)
+        # mock 里估算行（i%10==7）与错误行（i%11==0）不重合
+        est = next(r for r in rows if r.estimated)
+        self.assertFalse(est.is_error)
 
     def test_manager_info(self):
         info = self.b.manager_info()

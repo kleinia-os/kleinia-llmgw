@@ -16,9 +16,9 @@ except ValueError:
 gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gdk, Gtk  # noqa: E402
 
-from widgets import (button_row, make_entry_row, make_spin_row,  # noqa: E402
-                     make_textview_row, parse_name_lines, confirm_async,
-                     ColorDot)
+from widgets import (make_entry_row, make_spin_row,  # noqa: E402
+                     make_textview_group, parse_name_lines, confirm_async,
+                     ColorDot, set_form_content)
 from i18n import _  # noqa: E402
 from backend import BackendError  # noqa: E402
 
@@ -164,7 +164,7 @@ class KeysPage:
     ACTIONS = {
         "suspend": ("Suspend key?",
                     "Requests from apps holding this key will be rejected "
-                    "(429).", "Suspend", "suspend_key", True),
+                    "(401).", "Suspend", "suspend_key", True),
         "resume": ("Resume key", "Resume using this key?", "Resume",
                    "resume_key", False),
         "revoke": ("Revoke key?",
@@ -217,13 +217,14 @@ class KeysPage:
         dialog.present(self.win.window)
 
 
-class KeyFormDialog(Adw.PreferencesDialog):
+class KeyFormDialog(Adw.Dialog):
     """发放/编辑共用表单。
 
     发放：app 名 + 模型白名单 + 限额（默认 0 = 不限）+ 可选 AID；
     编辑：app 名只读，其余同上（数值 0 同样表示不限）。
-    模型白名单是可能很长的多行内容：整行文本框，而非行尾窄框；
-    留空（或单个 *）即不限制。
+    模型白名单是可能很长的多行内容：单独一组的整行文本框，排在限额行
+    之前（多行输入不是 PreferencesRow，混进行组会被排到全部行之后）；
+    留空（或单个 *）即不限制。主操作按钮固定在底栏，不随表单滚动。
     """
 
     def __init__(self, win, backend, edit_key=None):
@@ -233,56 +234,52 @@ class KeyFormDialog(Adw.PreferencesDialog):
         self.win = win
         self.backend = backend
         self.key = edit_key
-        self.set_size_request(480, -1)
+        self.set_content_width(480)
         page = Adw.PreferencesPage()
-        self.add(page)
 
-        group = Adw.PreferencesGroup(
+        identity = Adw.PreferencesGroup(
             title=_("Key settings") if self.editing else _("New key"))
-
         if self.editing:
-            group.add(Adw.ActionRow(title=_("App name"),
-                                    subtitle=edit_key.name))
+            identity.add(Adw.ActionRow(title=_("App name"),
+                                       subtitle=edit_key.name))
         else:
             self.name_row = make_entry_row(_("App name (unique)"))
-            group.add(self.name_row)
+            identity.add(self.name_row)
+        page.add(identity)
 
-        self.models_row, self.models_view = make_textview_row(
+        self.models_group, self.models_view = make_textview_group(
             _("Model allowlist"),
             _("One alias per line; empty or a single * means unrestricted"))
         if self.editing and edit_key.models and "*" not in edit_key.models:
             self.models_view.get_buffer().set_text(
                 "\n".join(edit_key.models))
-        group.add(self.models_row)
+        page.add(self.models_group)
 
+        limits = Adw.PreferencesGroup()
         self.rpm_row = make_spin_row(_("RPM (requests per minute)"),
                                      self._cur("rpm"), 0, 100000, 1,
                                      _("0 = unlimited"))
-        group.add(self.rpm_row)
+        limits.add(self.rpm_row)
         self.tpm_row = make_spin_row(_("TPM (tokens per minute)"),
                                      self._cur("tpm"), 0, 100000000, 10000,
                                      _("0 = unlimited"))
-        group.add(self.tpm_row)
+        limits.add(self.tpm_row)
         self.daily_row = make_spin_row(_("Daily token quota"),
                                        self._cur("daily_tokens"),
                                        0, 1000000000, 10000,
                                        _("0 = unlimited"))
-        group.add(self.daily_row)
+        limits.add(self.daily_row)
 
         self.aid_row = make_entry_row(
             _("AID binding (optional, links to agent identity)"))
         if self.editing and edit_key.aid:
             self.aid_row.set_text(edit_key.aid)
-        group.add(self.aid_row)
+        limits.add(self.aid_row)
+        page.add(limits)
 
-        group.add(button_row(
-            _("Save changes") if self.editing else _("Issue"),
-            self._on_submit,
-            icon=("object-select-symbolic" if self.editing
-                  else "list-add-symbolic"),
-            css_class="suggested-action"))
-
-        page.add(group)
+        self.action_button = set_form_content(
+            self, page, _("Save changes") if self.editing else _("Issue"),
+            self._on_submit)
 
     def _cur(self, field_name):
         """编辑预填当前值（0 = 不限）；发放默认 0。"""
@@ -294,7 +291,7 @@ class KeyFormDialog(Adw.PreferencesDialog):
         buf = self.models_view.get_buffer()
         return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
 
-    def _on_submit(self, row):
+    def _on_submit(self):
         models = parse_name_lines(self._buffer_text()) or ["*"]
         if self.editing:
             patch = {

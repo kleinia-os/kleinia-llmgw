@@ -4,7 +4,7 @@
 
   时间范围选择（24h/7d/30d → hour/day/day 分桶，页面内状态）
   4 张 KPI 卡（请求 / Token / 成本 / 错误率）× 内嵌 sparkline + 环比角标
-  主趋势面积折线（requests↔tokens 切换）
+  主趋势面积折线（requests↔tokens 切换），x 轴是铺满所选窗口的固定时间轴
   来源健康卡（健康灯行）+ 最近 8 条请求流（点击跳用量页）+ 告警列表
 """
 
@@ -20,15 +20,16 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gtk, Pango  # noqa: E402
 
 from fmt import (fmt_tokens, fmt_cost, fmt_latency, fmt_rel_time,  # noqa: E402
-                 fmt_pct1, fmt_int, fmt_delta)
+                 fmt_pct1, fmt_int, fmt_delta, bucket_axis, bucket_key)
 from widgets import (HealthDot, KpiCard, TrendChart, ColorDot,  # noqa: E402
                      stat_cell)
 from i18n import _  # noqa: E402
 from backend import SOURCE_TYPE_LABELS, BackendError  # noqa: E402
 
-# (hours, bucket, 标签)
-WINDOW_CHOICES = [(24, "hour", "24 hours"), (24 * 7, "day", "7 days"),
-                  (24 * 30, "day", "30 days")]
+# (hours, bucket, 轴上桶数, 标签)：轴铺满 hours，缺失桶补零
+WINDOW_CHOICES = [(24, "hour", 24, "24 hours"),
+                  (24 * 7, "day", 7, "7 days"),
+                  (24 * 30, "day", 30, "30 days")]
 
 METRIC_CHOICES = [("requests", "Request count"), ("tokens", "Token")]
 RECENT_LIMIT = 8
@@ -55,7 +56,7 @@ class OverviewPage:
         range_row = Adw.ActionRow(title=_("Time range"),
                                   subtitle=_("Bucketing follows the window"))
         self.range_drop = Gtk.DropDown.new_from_strings(
-            [label for _, _, label in WINDOW_CHOICES])
+            [_(label) for _hours, _bucket, _slots, label in WINDOW_CHOICES])
         self.range_drop.set_valign(Gtk.Align.CENTER)
         self.range_drop.connect("notify::selected", lambda *a: self.refresh())
         range_row.add_suffix(self.range_drop)
@@ -71,7 +72,7 @@ class OverviewPage:
             grid.attach(card, i % 2, i // 2, 1, 1)
         self.box.append(grid)
 
-        # ---- 延迟 / 缓存 概览卡（自用量页移入：窗口级聚合属于概览） ------------
+        # ---- 延迟 / 缓存 概览卡（窗口级聚合属于概览） --------------------------
         quality_grid = Gtk.Grid(column_spacing=12, row_spacing=12)
         self.latency_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
                                     spacing=6)
@@ -121,7 +122,7 @@ class OverviewPage:
         trend_group = Adw.PreferencesGroup(title=_("Trend"))
         metric_row = Adw.ActionRow(title=_("Metric"))
         self.metric_drop = Gtk.DropDown.new_from_strings(
-            [label for _, label in METRIC_CHOICES])
+            [_(label) for _key, label in METRIC_CHOICES])
         self.metric_drop.set_valign(Gtk.Align.CENTER)
         self.metric_drop.connect("notify::selected", lambda *a: self.refresh())
         metric_row.add_suffix(self.metric_drop)
@@ -174,9 +175,29 @@ class OverviewPage:
     def window_bucket(self):
         return WINDOW_CHOICES[self.range_drop.get_selected()][1]
 
+    @property
+    def window_slots(self):
+        return WINDOW_CHOICES[self.range_drop.get_selected()][2]
+
     # ------------------------------------------------------------------
     # 刷新
     # ------------------------------------------------------------------
+    def _bucket_rows(self, hist):
+        """直方图落到固定时间轴 → [(轴键, 请求, token, 成本)]，缺失桶为 0。"""
+        kind = self.window_bucket
+        axis = bucket_axis(kind, self.window_slots, self.backend.now(),
+                           [b.label for b in hist])
+        by_key = {bucket_key(b.label, kind): b for b in hist}
+        rows = []
+        for key in axis:
+            bucket = by_key.get(key)
+            rows.append((key,
+                         bucket.requests if bucket else 0,
+                         bucket.tokens if bucket else 0,
+                         bucket.cost if bucket is not None and
+                         bucket.cost is not None else 0.0))
+        return rows
+
     def refresh(self):
         hours = self.window_hours
         try:
@@ -190,10 +211,12 @@ class OverviewPage:
         try:
             hist = self.backend.histogram(hours, self.window_bucket, "")
         except BackendError:
-            hist = []
-        self._refresh_kpis(stats, prev_stats, hist)
+            hist = None
+        # 无数据/读失败：图表显示“暂无数据”而非补零的空轴
+        rows = self._bucket_rows(hist) if hist else None
+        self._refresh_kpis(stats, prev_stats, rows)
         self._refresh_quality(stats)
-        self._refresh_trend(hist)
+        self._refresh_trend(rows)
         self._refresh_health()
         self._refresh_recent()
         if stats is None:
@@ -201,18 +224,20 @@ class OverviewPage:
                 card.set_value("—")
 
     # ---- KPI ----------------------------------------------------------
-    def _refresh_kpis(self, stats, prev, hist):
+    def _refresh_kpis(self, stats, prev, rows):
         if stats is None:
             return
+        # 直方图读失败时没有行：迷你图清空，数值与环比仍按 Stats 刷新
+        rows = rows or []
         # 环比：Stats 的 sums/counts 可加，前窗口 = stats(2W) − stats(W)
         def _prev_of(cur_value, prev_value):
             if prev is None:
                 return None
             return max(0, prev_value - cur_value)
 
-        requests_series = [b.requests for b in hist]
-        tokens_series = [b.tokens for b in hist]
-        cost_series = [b.cost or 0.0 for b in hist]
+        requests_series = [requests for _key, requests, _tokens, _cost in rows]
+        tokens_series = [tokens for _key, _requests, tokens, _cost in rows]
+        cost_series = [cost for _key, _requests, _tokens, cost in rows]
 
         # 请求数
         card = self.cards["requests"]
@@ -291,20 +316,24 @@ class OverviewPage:
         # 缓存网格是 card 的第二个子件（标题后）；显隐随 has_cache
         grid = self.cache_card.get_first_child().get_next_sibling()
         grid.set_visible(has_cache)
-        denom = stats.in_tokens + stats.cache_read
-        hit = stats.cache_read / float(denom) if denom else 0.0
-        self.cache_labels["hit"].set_text(fmt_pct1(hit))
+        # 缓存读是输入 token 的切出量：命中率 = cache_read / in_tokens
+        self.cache_labels["hit"].set_text(
+            fmt_pct1(stats.cache_read / float(stats.in_tokens))
+            if stats.in_tokens else "—")
         self.cache_labels["write"].set_text(fmt_tokens(stats.cache_write))
 
     # ---- 趋势 ------------------------------------------------------------
-    def _refresh_trend(self, hist):
+    def _refresh_trend(self, rows):
         metric = METRIC_CHOICES[self.metric_drop.get_selected()][0]
+        if rows is None:
+            self.trend.set_rows([])
+            return
         if metric == "tokens":
-            series = [(b.label, b.tokens) for b in hist]
+            series = [(key, tokens) for key, _req, tokens, _cost in rows]
             self.trend.set_rows(series, format_value=fmt_tokens,
                                 bucket_kind=self.window_bucket)
         else:
-            series = [(b.label, b.requests) for b in hist]
+            series = [(key, requests) for key, requests, _t, _c in rows]
             self.trend.set_rows(series, format_value=fmt_int,
                                 bucket_kind=self.window_bucket)
 
@@ -350,7 +379,7 @@ class OverviewPage:
             rows = self.backend.usage_recent(RECENT_LIMIT)
         except BackendError:
             rows = []
-        now = time.time()
+        now = self.backend.now()
         if not rows:
             row = Adw.ActionRow(title=_("No requests yet"),
                                 subtitle=_("Requests sent through the gateway "

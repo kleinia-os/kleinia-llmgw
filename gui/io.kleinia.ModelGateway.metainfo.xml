@@ -17,7 +17,7 @@
     </p>
   </description>
   <developer_name translatable="no">Kleinia</developer_name>
-  <project_license>LicenseRef-Proprietary</project_license>
+  <project_license>Apache-2.0</project_license>
   <metadata_license>CC0-1.0</metadata_license>
   <launchable type="desktop-id">io.kleinia.ModelGateway.desktop</launchable>
   <url type="homepage">https://kleinia.io/llmgw</url>
@@ -34,13 +34,17 @@
   <releases>
     <release version="0.1.0" date="2026-10-28">
       <description>
-        <p>Initial G0 slice: six pages (overview, sources, models, keys,
-           routing, usage), mock backend with live simulated data, D-Bus
-           management-plane client (system bus or peer-to-peer address),
-           GNOME Shell search provider.</p>
-        <p xml:lang="zh_CN">首个 G0 切片：六页（概览/模型源/模型/应用与密钥/
-           路由/用量）、带模拟数据的 mock 后端、D-Bus 管理面客户端（system
-           总线或对等连接）、GNOME Shell 全局搜索 provider。</p>
+        <p>Management application for llmgwd, the Kleinia system model
+           gateway. Six pages: overview (requests, tokens, cost, error rate,
+           latency, cache and source health), upstream sources with priority
+           and weight scheduling, model aliases and per-model prices, app
+           keys and their limits, usage charts and aggregates, and a
+           paginated call log. The daemon is reached over its D-Bus
+           management plane (system bus or peer-to-peer address); a built-in
+           simulated backend (--mock) shows the application without a
+           daemon. Includes a GNOME Shell search provider that opens a
+           source, model or key from the global search.</p>
+        <p xml:lang="zh_CN">llmgwd（Kleinia 系统级模型网关）的管理应用。六个页面：概览（请求数、Token、成本、错误率、延迟、缓存与模型源健康度）、按优先级 + 权重调度的上游模型源、模型别名与每模型定价、应用密钥及其限额、用量图表与聚合、分页调用日志。通过 D-Bus 管理面访问守护进程（system 总线或对等连接地址）；内置模拟后端（--mock）可在没有守护进程时展示应用。附带 GNOME Shell 全局搜索 provider，可从全局搜索直接打开某个模型源、模型或密钥。</p>
       </description>
     </release>
   </releases>

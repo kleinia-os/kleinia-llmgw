@@ -1,22 +1,23 @@
 """backend.py — io.kleinia.ModelGateway 的后端抽象层。
 
-两类可互换实现（polman app 的 polman-client.py 架构范本）：
+两类可互换实现，对窗口/页面层同构：
 
   * ``MockBackend``  进程内假数据 + 5s 模拟数据变化（``live=True`` 时），
                      纯 Python/GLib，无 D-Bus、无 GTK——unittest 直接可测；
-  * ``DBusBackend``  真实 llmgwd 管理面（``internal/dbusapi``，APIVer 2，
-                     已实测联调）。默认 system 总线
+                     时钟可注入（``clock``），页面经 ``now()`` 取时。
+  * ``DBusBackend``  llmgwd 管理面客户端。默认 system 总线
                      ``io.kleinia.ModelGateway`` @ ``/io/kleinia/ModelGateway``；
                      ``--dbus-address unix:path=/tmp/x`` 走对等连接（对应
                      llmgwd ``--dbus-p2p=<path>``；宿主无 dbus-daemon 时的
                      联调通道，p2p 跳过 polkit）。
 
-对外（对窗口/页面层）两者完全同构：全部是同步查询/变更方法（失败抛
-``BackendError``）+ GObject 信号驱动刷新（禁止轮询）：
+全部是同步查询/变更方法（失败抛 ``BackendError``）+ GObject 信号驱动刷新：
 
   信号：
     connected()                        后端就绪（manager 属性可用）
-    disconnected(str reason)           连接断开/失败（UI 显示 Banner + 重试）
+    disconnected(str reason)           连接断开/失败（UI 显示 Banner + 重试）；
+                                       总线模式下启动 ``STARTUP_TIMEOUT_SECONDS``
+                                       内未连上也会发一次（守护进程未运行）
     sources-changed()                  源列表/状态变化，应重拉
     keys-changed()                     key 列表变化
     usage-changed()                    用量数据变化
@@ -48,7 +49,7 @@ from gi.repository import Gio, GLib, GObject  # noqa: E402
 from i18n import _  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# 常量（契约 §：D-Bus 管理 API）
+# 常量（D-Bus 管理 API）
 # ---------------------------------------------------------------------------
 BUS_NAME = "io.kleinia.ModelGateway"
 OBJECT_PATH = "/io/kleinia/ModelGateway"
@@ -76,8 +77,9 @@ GLM_VERSION = "0.1.0"
 # 冷读同步一次（首帧不闪空态），之后 TTL 内直接回缓存值；过期则先回旧值、
 # 由工作线程回源，完成后仅在数据变化时于主线程广播 signal 刷新页面。
 CACHE_TTL = 2.0            # 秒：读缓存有效期
-POLL_USAGE_SECONDS = 5     # 用量类（stats/histogram/recent）主动回源周期
+POLL_USAGE_SECONDS = 5     # 用量类（stats/histogram/recent/logs）主动回源周期
 POLL_STATE_SECONDS = 20    # sources/keys 慢轮询（捕捉 llmgwctl 等外部改动）
+STARTUP_TIMEOUT_SECONDS = 2  # 总线模式下启动后多久没连上就报“守护进程未运行”
 
 
 class BackendError(Exception):
@@ -173,6 +175,8 @@ class UsageRow:
     latency_ms: int = 0
     status: str = "ok"
     error_kind: str = ""         # real 行的错误分类（错误行红点 tooltip 用）
+    # token 数是本地估算（上游未报告 usage）：表格/详情以 ≈ 标记
+    estimated: bool = False
     # ---- 详情字段（Logs 页详情弹层；mock 部分为合成值） ----
     req_id: str = ""
     upstream_model: str = ""
@@ -363,7 +367,7 @@ def parse_key(d):
 
 def parse_usage_row(d):
     """UsageRow：兼容 mock（ts epoch/ident/model/...）与 real
-    （ts RFC3339/key_name/model_alias/input_tokens/status 整数/...）。"""
+    （ts RFC3339/key_name/model_alias/input_tokens/status 整数/estimated/...）。"""
     return UsageRow(
         ts=_as_ts(_first(d, "ts", default=0.0), 0.0) or time.time(),
         ident=_as_str(_first(d, "ident", "key_name", default="")),
@@ -375,6 +379,7 @@ def parse_usage_row(d):
         latency_ms=_as_int(d.get("latency_ms")),
         status=_status_label(_first(d, "status", default="ok")),
         error_kind=_as_str(d.get("error_kind")),
+        estimated=_as_bool(d.get("estimated"), False),
         req_id=_as_str(_first(d, "req_id", default="")),
         upstream_model=_as_str(_first(d, "upstream_model", "upstream",
                                        default="")),
@@ -606,8 +611,16 @@ class Backend(GObject.Object):
         raise NotImplementedError
 
     # ---- 便捷 ------------------------------------------------------------
+    def now(self):
+        """后端数据所依据的时钟（epoch 秒）；页面据此排布时间轴、判断“今天”。"""
+        return time.time()
+
     def alias_sources(self):
-        """聚合：alias → [source name]，模型页数据（/v1/models 语义）。"""
+        """聚合：alias → [source name]，模型页数据（/v1/models 语义）。
+
+        alias 不区分大小写排序（"a-model" 排在 "Qwen" 之前），同名仅大小写
+        不同时再按原文排序，保证顺序稳定。
+        """
         agg = {}
         for src in self.list_sources():
             if not src.enabled:
@@ -616,7 +629,9 @@ class Backend(GObject.Object):
                 agg.setdefault(m.alias, [])
                 if src.name not in agg[m.alias]:
                     agg[m.alias].append(src.name)
-        return {alias: sorted(names) for alias, names in sorted(agg.items())}
+        ordered = sorted(agg.items(),
+                         key=lambda item: (item[0].casefold(), item[0]))
+        return {alias: sorted(names) for alias, names in ordered}
 
 
 # ---------------------------------------------------------------------------
@@ -629,13 +644,17 @@ class MockBackend(Backend):
       需要推进时间时手工调 ``tick()``。
     * ``live=True``：每 5s ``tick()`` 一次（模拟新请求、健康翻转、
       配额告警信号），GUI 演示用。
+    * ``clock``：零参可调用，返回模拟世界的当前 epoch 秒（默认
+      ``time.time``）。种子行、直方图锚点、窗口过滤全部走 ``now()``，
+      单测注入固定时刻即可与真实墙上时钟解耦。
     """
 
     TICK_SECONDS = 5
 
-    def __init__(self, live=False, seed=42):
+    def __init__(self, live=False, seed=42, clock=None):
         GObject.Object.__init__(self)
         self._live = live
+        self._clock = clock or time.time
         self._rand = random.Random(seed)
         self._sources = []          # [dict 内部 JSON 形态]
         self._next_source_id = 1
@@ -648,9 +667,12 @@ class MockBackend(Backend):
         if live:
             GLib.timeout_add_seconds(self.TICK_SECONDS, self._live_tick)
 
+    def now(self):
+        return self._clock()
+
     # ---- 初始数据 --------------------------------------------------------
     def _seed_data(self):
-        now = time.time()
+        now = self.now()
         self._sources = [
             {
                 "id": 1, "name": "primary", "type": "openai",
@@ -742,6 +764,8 @@ class MockBackend(Backend):
                 "ttft_ms": 90 + i * 15,
                 "stream": i % 3 == 0,
                 "error_kind": "rate_limited" if status != "ok" else "",
+                # 每 10 行一行是本地估算（上游未报 usage），与错误行不重合
+                "estimated": i % 10 == 7,
             })
         self._usage.sort(key=lambda r: r["ts"], reverse=True)
         self._seed_histogram()
@@ -874,7 +898,7 @@ class MockBackend(Backend):
             "tpm": _as_int(opts.get("tpm"), 1_000_000),
             "daily_tokens": _as_int(opts.get("daily_tokens"), 2_000_000),
             "aid": _as_str(opts.get("aid")),
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "created_at": self._rfc3339(self.now()),
             "revoked_at": "",
         }
         self._next_key_id += 1
@@ -924,9 +948,13 @@ class MockBackend(Backend):
         key = self._find_key(key_id)
         if key["revoked_at"]:
             raise BackendError(_("Key already revoked"), "InvalidState")
-        key["revoked_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        key["revoked_at"] = self._rfc3339(self.now())
         self.emit("keys-changed")
         return parse_key(key)
+
+    @staticmethod
+    def _rfc3339(epoch):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
     # ---- Models1（定价） ---------------------------------------------------
     def list_prices(self):
@@ -962,9 +990,9 @@ class MockBackend(Backend):
         del self._prices[str(alias)]
         self.emit("prices-changed")
 
-    # ---- Usage1（旧面：汇总 / 最近 / 配额窗口） ------------------------------
+    # ---- Usage1（汇总 / 最近 / 配额窗口） ------------------------------------
     def usage_summary(self, since_hours=24):
-        cutoff = time.time() - since_hours * 3600
+        cutoff = self.now() - since_hours * 3600
         rows = [r for r in self._usage if r["ts"] >= cutoff]
         health = {s["name"]: s["health"]["state"] for s in self._sources}
         return UsageSummary(
@@ -982,7 +1010,7 @@ class MockBackend(Backend):
 
     def usage_logs(self, since_hours=24, offset=0, limit=50, filters=None):
         filters = filters or {}
-        cutoff = time.time() - since_hours * 3600
+        cutoff = self.now() - since_hours * 3600
         needle = _as_str(filters.get("search")).casefold()
         rows = []
         for i, r in enumerate(self._usage):
@@ -1017,7 +1045,7 @@ class MockBackend(Backend):
                 break
         if key is None:
             raise BackendError(_("No such key: %s") % (ident,), "NoSuchKey")
-        now = time.time()
+        now = self.now()
         day = time.strftime("%Y-%m-%d", time.localtime(now))
         rows = [r for r in self._usage if r["ident"] == key["name"]]
 
@@ -1033,7 +1061,7 @@ class MockBackend(Backend):
             KeyWindow("daily_tokens", _tok(today_rows), key["daily_tokens"]),
         ]
 
-    # ---- Usage1 新面：确定性直方图 / 窗口指标 ---------------------------------
+    # ---- Usage1：确定性直方图 / 窗口指标 ---------------------------------------
     # 直方图与 _usage 行是 mock 里两条独立序列（真后端同源于 SQLite usage 表）：
     # 直方图保证“固定 3 个 hour 桶 × 2 个 key”的确定形状供单测；量级与
     # _usage（48 请求）对齐，GUI 演示不突兀。
@@ -1050,9 +1078,9 @@ class MockBackend(Backend):
         return time.strftime("%Y-%m-%dT%H:00:00Z", time.gmtime(ts))
 
     def _seed_histogram(self):
-        """固定 3 个 hour 桶（锚定当前整点回推）× 2 个 key 组，值确定。"""
+        """固定 3 个 hour 桶（锚定 now() 所在整点回推）× 2 个 key 组，值确定。"""
         hour = 3600
-        anchor = int(time.time() // hour) * hour
+        anchor = int(self.now() // hour) * hour
         # (回推小时数, group, requests, in, out)
         series = [
             (2, "opencode", 6, 9800, 3200),
@@ -1076,7 +1104,7 @@ class MockBackend(Backend):
     def _hist_append_tick(self):
         """live tick：追加一个更新的 hour 桶（值按拍号递增，保持确定性）。"""
         last_ts = max(b["ts"] for b in self._hist) if self._hist else \
-            int(time.time() // 3600) * 3600 - 3600
+            int(self.now() // 3600) * 3600 - 3600
         n = self._tick_no
         hour = 3600
         for group, reqs, in_tok, out_tok in (
@@ -1097,7 +1125,7 @@ class MockBackend(Backend):
         if dimension not in ("", "key_name", "model_alias", "source_name",
                              "aid"):
             raise BackendError(_("unknown dimension: %s") % dimension, "InvalidArg")
-        cutoff = time.time() - since_hours * 3600
+        cutoff = self.now() - since_hours * 3600
         rows = [b for b in self._hist if b["ts"] >= cutoff]
         dim_map = self._HIST_DIM_MAPS.get(dimension)
 
@@ -1146,7 +1174,7 @@ class MockBackend(Backend):
         return sorted_values[min(rank, len(sorted_values)) - 1]
 
     def stats(self, since_hours=24):
-        cutoff = time.time() - since_hours * 3600
+        cutoff = self.now() - since_hours * 3600
         rows = [r for r in self._usage if r["ts"] >= cutoff]
         if not rows:
             return StatsSummary()
@@ -1189,8 +1217,8 @@ class MockBackend(Backend):
         self._tick_no += 1
         self._hist_append_tick()
         n = self._tick_no
-        now = time.time()
-        for _ in range(self._rand.randrange(1, 4)):
+        now = self.now()
+        for _row in range(self._rand.randrange(1, 4)):
             model = self._rand.choice(["model-a", "test-model",
                                        "model-b", "model-x"])
             ident, agent = self._rand.choice(
@@ -1212,6 +1240,7 @@ class MockBackend(Backend):
                 "ttft_ms": self._rand.randrange(80, 600),
                 "stream": self._rand.random() < 0.34,
                 "error_kind": "",
+                "estimated": self._rand.random() < 0.25,
             })
         self.emit("usage-changed")
 
@@ -1222,7 +1251,8 @@ class MockBackend(Backend):
                              "fails": 2 if state == "degraded" else 0,
                              "cooling_until": ""}
             self.emit("source-health", str(src["id"]), state,
-                      "连续探测失败" if state == "degraded" else "恢复")
+                      _("probes kept failing") if state == "degraded"
+                      else _("recovered"))
             self.emit("sources-changed")
 
         if n % 4 == 0:
@@ -1234,12 +1264,13 @@ class MockBackend(Backend):
 
 
 # ---------------------------------------------------------------------------
-# DBusBackend —— llmgwd 真实管理面（internal/dbusapi 契约，APIVer 2，实测）
+# DBusBackend —— llmgwd 管理面客户端（internal/dbusapi 契约，APIVer 2）
 # ---------------------------------------------------------------------------
 # 线形状（与 Go 端 internal/dbusapi/api.go 完全一致；复杂载荷为 JSON 字符串，
 # 其余为浅类型参数）：
 #   Sources1  ListSources() → as        每项 Source JSON
-#             AddSource(s spec) → u id
+#             AddSource(s spec) → u id  spec 含 name/type/base_url/api_key/
+#                                   models/priority/weight/enabled
 #             UpdateSource(u id, s patch) → ()
 #             RemoveSource(u id) → ()
 #             SetPriority(u id, i v) / SetWeight(u id, i v) → ()
@@ -1249,6 +1280,7 @@ class MockBackend(Backend):
 #             SuspendKey/ResumeKey/RevokeKey(s name) → ()
 #   Usage1    Summary(s since_rfc3339) → as [byKey,byModel,bySource,byAid]
 #             Recent(u limit) → as      每项 Usage JSON
+#             Logs(s since, u offset, u limit, s filter) → (as rows, u total)
 #             KeyWindows(s "key:<name>"|"aid:<aid>") → s {rpm,tpm,daily,limits}
 #             Histogram(s since, s hour|day, s dimension) → as
 #                 每项 {label,group,requests,in,out,cost|null}
@@ -1258,6 +1290,7 @@ class MockBackend(Backend):
 #   Manager1  属性 Version(u)/Backend(s)/HTTPAddr(s)
 #   信号      Sources1.SourceHealthChanged(u,s,s)
 #             Quota1.QuotaWarning(s ident, s window, d pct)  pct 为分数(0-1)
+# 授权类错误名 → 面向用户的固定文案；其余错误一律透出守护进程的说明原文。
 FRIENDLY_ERRORS = {
     "io.kleinia.ModelGateway.NotAuthorized":
         _("Permission denied (polkit authorization failed)"),
@@ -1269,15 +1302,20 @@ FRIENDLY_ERRORS = {
         _("Not authorized for this operation (admin consent required)"),
     "org.freedesktop.DBus.Error.ServiceUnknown":
         _("llmgwd is not registered on the bus"),
-    "org.freedesktop.DBus.Error.InvalidArgs":
-        _("Backend rejected the arguments"),
 }
 
 IFACE_QUOTA = "io.kleinia.Quota1"
 
 
 def friendly_dbus_error(err):
-    """GLib.Error(GDBus) → BackendError（polkit 拒绝有专门文案）。"""
+    """GLib.Error(GDBus) → BackendError。
+
+    ``message``：授权类错误名换成 FRIENDLY_ERRORS 的文案；其余错误
+    （InvalidArgs / Failed / 守护进程自定义错误名）原样给出守护进程的
+    说明，没有说明时给错误名——守护进程的校验提示（如 "type must be
+    one of openai, openai-responses, anthropic"）直达用户。
+    ``kind``：错误名末段；消息里没有错误名时为 "Failed"。
+    """
     msg = getattr(err, "message", None) or str(err)
     name, detail = None, msg
     if msg.startswith("GDBus.Error:"):
@@ -1286,22 +1324,22 @@ def friendly_dbus_error(err):
             name, detail = rest.split(":", 1)
             name, detail = name.strip(), detail.strip()
         else:
-            name = rest
-    kind = "Failed"
-    if name and name.startswith("io.kleinia.ModelGateway."):
-        kind = name.rsplit(".", 1)[-1]
+            name, detail = rest, ""
+    kind = name.rsplit(".", 1)[-1] if name else "Failed"
     if name in FRIENDLY_ERRORS:
         return BackendError(FRIENDLY_ERRORS[name], kind)
-    if kind != "Failed":
-        return BackendError("%s：%s" % (kind, detail or name), kind)
-    return BackendError(detail or msg, kind)
+    return BackendError(detail or name or msg, kind)
 
 
 class DBusBackend(Backend):
-    """llmgwd 真实管理面客户端。
+    """llmgwd 管理面客户端。
 
     * ``address=None``：system 总线，watch ``io.kleinia.ModelGateway``
-      名称出现/消失（掉线 → disconnected 信号 → Banner）；
+      名称出现/消失。启动 ``STARTUP_TIMEOUT_SECONDS`` 内没连上 → 发
+      ``disconnected("llmgwd is not running on the system bus")``（守护
+      进程未运行时名称监视器只回调一次 vanished 且随之撤销，不会再有
+      后续通知；UI 靠 Banner 的重试 → ``reconnect()`` 重新拉起监视器）；
+      连上后又消失 → ``disconnected("llmgwd has left the bus")``。
     * ``address="unix:path=..."``：对等连接
       （Gio.DBusConnection.new_for_address_sync + AUTHENTICATION_CLIENT，
       对应 llmgwd 的 ``--dbus-p2p=<path>``；宿主无 dbus-daemon 时的通道，
@@ -1315,6 +1353,7 @@ class DBusBackend(Backend):
         self._conn = None
         self._dest = None            # 总线模式为 BUS_NAME；p2p 为 None
         self._watch_id = None
+        self._startup_id = None      # 启动超时定时器（连上或重新初始化时撤销）
         self._sig_ids = []
         self._info = {"version": "?", "backend": "?", "http_addr": "?"}
         self._ready = False
@@ -1337,6 +1376,11 @@ class DBusBackend(Backend):
                 self.emit("disconnected",
                           _("Peer connection failed: %s") % (err.message or err))
         else:
+            # 先 armed 超时再挂监视器：监视器只在名称出现/消失时回调，
+            # 守护进程不在时不会再来第二次，超时是唯一的“没连上”通知。
+            self._cancel_startup_timeout()
+            self._startup_id = GLib.timeout_add_seconds(
+                STARTUP_TIMEOUT_SECONDS, self._on_startup_timeout)
             self._watch_id = Gio.bus_watch_name(
                 self._bus_type, BUS_NAME, Gio.BusNameWatcherFlags.NONE,
                 self._on_name_appeared, self._on_name_vanished)
@@ -1344,6 +1388,18 @@ class DBusBackend(Backend):
     def reconnect(self):
         self._teardown()
         self.initialize()
+
+    def _cancel_startup_timeout(self):
+        if self._startup_id is not None:
+            GLib.Source.remove(self._startup_id)
+            self._startup_id = None
+
+    def _on_startup_timeout(self):
+        self._startup_id = None
+        if not self._ready:
+            self.emit("disconnected",
+                      _("llmgwd is not running on the system bus"))
+        return GLib.SOURCE_REMOVE
 
     def _teardown(self):
         if self._watch_id is not None:
@@ -1373,6 +1429,7 @@ class DBusBackend(Backend):
             self.emit("disconnected", _("llmgwd has left the bus"))
 
     def _attach(self, conn, dest):
+        self._cancel_startup_timeout()
         self._conn = conn
         self._dest = dest
         try:
@@ -1387,10 +1444,11 @@ class DBusBackend(Backend):
                 Gio.DBusSignalFlags.NONE, cb, None))
         self._load_manager_info()
         self._ready = True
-        # 主动轮询：用量族 5s、状态族 20s，只回源页面已用过的缓存键；
-        # 数据有变化才广播 signal（页面随之刷新，无变化零开销）。
+        # 主动轮询：用量族（含 logs: 分页缓存）5s、状态族 20s，只回源页面
+        # 已用过的缓存键；数据有变化才广播 signal（页面随之刷新，无变化零开销）。
         self._poll_ids.append(GLib.timeout_add_seconds(
-            POLL_USAGE_SECONDS, self._poll_tick, ("hist", "stats", "recent")))
+            POLL_USAGE_SECONDS, self._poll_tick,
+            ("hist", "stats", "recent", "logs")))
         self._poll_ids.append(GLib.timeout_add_seconds(
             POLL_STATE_SECONDS, self._poll_tick, ("sources", "keys")))
         self.emit("connected")
@@ -1563,6 +1621,7 @@ class DBusBackend(Backend):
             "base_url": spec.get("base_url"),
             "api_key": spec.get("api_key") or "",
             "models": spec.get("models") or [],
+            "enabled": _as_bool(spec.get("enabled"), True),
         }
         for key in ("priority", "weight"):
             if spec.get(key) is not None:
@@ -1577,7 +1636,8 @@ class DBusBackend(Backend):
                       base_url=payload["base_url"],
                       has_key=bool(payload["api_key"]),
                       priority=payload.get("priority", 10),
-                      weight=payload.get("weight", 100), enabled=True)
+                      weight=payload.get("weight", 100),
+                      enabled=payload["enabled"])
 
     def update_source(self, source_id, patch):
         payload = {}
@@ -1628,9 +1688,11 @@ class DBusBackend(Backend):
         ok = bool(raw.get("ok"))
         detail = _as_str(raw.get("error"))
         if ok and not detail:
-            detail = "发现 %d 个模型" % _as_int(raw.get("model_count"))
+            detail = _("Found %d models") % _as_int(raw.get("model_count"))
+        if not detail:
+            detail = _("Probe failed") if not ok else _("Probe succeeded")
         return {"ok": ok, "latency_ms": _as_int(raw.get("latency_ms")),
-                "detail": detail or ("探测失败" if not ok else "探测成功")}
+                "detail": detail}
 
     # ---- Keys1 -----------------------------------------------------------------
     def list_keys(self):
@@ -1725,7 +1787,7 @@ class DBusBackend(Backend):
         return out
 
     def set_price(self, alias, components):
-        """Keys1.SetPrice(alias, JSON)。JSON 只带启用的分量（None=未启用）。"""
+        """Models1.SetPrice(alias, JSON)。JSON 只带启用的分量（None=未启用）。"""
         payload = {}
         for name in ("input_per_mtok", "output_per_mtok",
                      "cache_read_per_mtok", "cache_write_per_mtok"):
@@ -1751,7 +1813,7 @@ class DBusBackend(Backend):
             "%Y-%m-%dT%H:%M:%SZ")
 
     def usage_summary(self, since_hours=24):
-        since = self._rfc3339(time.time() - since_hours * 3600)
+        since = self._rfc3339(self.now() - since_hours * 3600)
         result = self._call(IFACE_USAGE, "Summary",
                             GLib.Variant("(s)", (since,)), self._v("(as)"))
         groups = self._json_list(result)     # [byKey, byModel, bySource, byAid]
@@ -1804,7 +1866,7 @@ class DBusBackend(Backend):
             "usage-changed")
 
     def _fetch_logs(self, since_hours, offset, limit, payload):
-        since = self._rfc3339(time.time() - since_hours * 3600)
+        since = self._rfc3339(self.now() - since_hours * 3600)
         result = self._call(
             IFACE_USAGE, "Logs",
             GLib.Variant("(suus)", (since, int(offset), int(limit),
@@ -1851,7 +1913,7 @@ class DBusBackend(Backend):
             "usage-changed")
 
     def _fetch_histogram(self, since_hours, bucket, dimension):
-        since = self._rfc3339(time.time() - since_hours * 3600)
+        since = self._rfc3339(self.now() - since_hours * 3600)
         result = self._call(
             IFACE_USAGE, "Histogram",
             GLib.Variant("(sss)", (since, bucket, dimension)),
@@ -1865,7 +1927,7 @@ class DBusBackend(Backend):
                             "usage-changed")
 
     def _fetch_stats(self, since_hours):
-        since = self._rfc3339(time.time() - since_hours * 3600)
+        since = self._rfc3339(self.now() - since_hours * 3600)
         result = self._call(IFACE_USAGE, "Stats",
                             GLib.Variant("(s)", (since,)), self._v("(s)"))
         try:

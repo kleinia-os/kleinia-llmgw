@@ -119,6 +119,20 @@ class ParseUsageTest(unittest.TestCase):
         self.assertEqual(row.in_tokens, 0)
         self.assertEqual(row.status, "ok")
 
+    def test_row_estimated(self):
+        # 上游未报告 usage 时守护进程本地估算 → estimated=true
+        row = parse_usage_row({"ts": 1790000000.5, "ident": "a",
+                               "model": "m", "in_tokens": 100,
+                               "out_tokens": 40, "estimated": True})
+        self.assertTrue(row.estimated)
+
+    def test_row_estimated_defaults_off(self):
+        row = parse_usage_row({"ts": 1, "ident": "a", "model": "m"})
+        self.assertFalse(row.estimated)
+        row = parse_usage_row({"ts": 1, "ident": "a", "model": "m",
+                               "estimated": "yes"})
+        self.assertTrue(row.estimated)
+
     def test_summary(self):
         summary = parse_summary({
             "requests": 12, "tokens_in": 100, "tokens_out": 50,

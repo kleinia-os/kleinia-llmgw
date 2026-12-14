@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""fmt.py 格式化工具单测（纯逻辑，无 GTK）。"""
+"""fmt.py 格式化工具单测（纯逻辑，无 GTK）。
+
+本地时间相关断言（fmt_bucket_label/fmt_clock_time/bucket_axis）统一把 TZ
+钉在 Asia/Shanghai（UTC+8）：UTC 标签换算到本地 +8h，且本地日期与 UTC
+日期在固定时刻上重合，任意宿主时区下结果一致。
+"""
 
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(
@@ -11,7 +17,31 @@ sys.path.insert(0, os.path.join(
 
 import i18n  # noqa: E402
 from fmt import (fmt_tokens, fmt_cost, fmt_latency, fmt_rel_time,  # noqa: E402
-                 fmt_pct1, fmt_int, fmt_delta, fmt_bucket_label)
+                 fmt_pct1, fmt_int, fmt_delta, fmt_bucket_label,
+                 fmt_clock_time, bucket_key, bucket_axis)
+
+# 2026-10-26T07:33:20Z（UTC 正午后）；Asia/Shanghai 本地 15:33:20，同日
+FIXED_NOW = 1_793_000_000.0
+
+
+class TZPinnedTest(unittest.TestCase):
+    """把宿主时区钉在 Asia/Shanghai 的用例基类。"""
+
+    TZ = "Asia/Shanghai"
+
+    @classmethod
+    def setUpClass(cls):
+        cls._old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = cls.TZ
+        time.tzset()
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = cls._old_tz
+        time.tzset()
 
 
 class FmtTokensTest(unittest.TestCase):
@@ -124,11 +154,86 @@ class FmtDeltaTest(unittest.TestCase):
         self.assertIsNone(fmt_delta(5, -1))
 
 
-class FmtBucketLabelTest(unittest.TestCase):
-    def test_hour_and_day(self):
-        self.assertEqual(fmt_bucket_label("2026-10-28T14:00:00Z"), "14:00")
-        self.assertEqual(fmt_bucket_label("2026-10-28T00:00:00Z"), "10-28")
-        self.assertEqual(fmt_bucket_label("2026-10-28"), "2026-10-28")
+class FmtBucketLabelTest(TZPinnedTest):
+    """小时桶标签换算到本地时刻，日桶标签直接取日期。"""
+
+    def test_hour_label_local(self):
+        self.assertEqual(fmt_bucket_label("2026-10-28T14:00:00Z", "hour"),
+                         "22:00")          # UTC 14:00 → 本地 +8
+        self.assertEqual(fmt_bucket_label("2026-10-28T16:00:00Z", "hour"),
+                         "00:00")
+
+    def test_day_label(self):
+        self.assertEqual(fmt_bucket_label("2026-10-28T00:00:00Z", "day"),
+                         "10-28")
+        self.assertEqual(fmt_bucket_label("2026-10-05T00:00:00Z", "day"),
+                         "10-5")
+
+    def test_bad(self):
+        self.assertEqual(fmt_bucket_label("oops", "hour"), "oops")
+        self.assertEqual(fmt_bucket_label("oops", "day"), "oops")
+
+
+class FmtClockTimeTest(TZPinnedTest):
+    def test_same_day(self):
+        self.assertEqual(fmt_clock_time(FIXED_NOW, FIXED_NOW), "15:33:20")
+        self.assertEqual(fmt_clock_time(FIXED_NOW - 3600, FIXED_NOW),
+                         "14:33:20")
+
+    def test_other_day_carries_date(self):
+        self.assertEqual(fmt_clock_time(FIXED_NOW - 2 * 86400, FIXED_NOW),
+                         "10-24 15:33:20")
+
+    def test_bad(self):
+        self.assertEqual(fmt_clock_time(None, FIXED_NOW), "—")
+
+    def test_default_now(self):
+        self.assertEqual(fmt_clock_time(time.time()),
+                         time.strftime("%H:%M:%S"))
+
+
+class BucketKeyTest(unittest.TestCase):
+    def test_hour_passthrough(self):
+        self.assertEqual(bucket_key("2026-10-26T07:00:00Z", "hour"),
+                         "2026-10-26T07:00:00Z")
+
+    def test_day_takes_date(self):
+        self.assertEqual(bucket_key("2026-10-26T00:00:00Z", "day"),
+                         "2026-10-26")
+
+
+class BucketAxisTest(TZPinnedTest):
+    def test_hour_axis_spans_window(self):
+        axis = bucket_axis("hour", 24, now=FIXED_NOW)
+        self.assertEqual(len(axis), 24)
+        self.assertEqual(axis[-1], "2026-10-26T07:00:00Z")
+        self.assertEqual(axis[-2], "2026-10-26T06:00:00Z")
+        self.assertEqual(axis[0], "2026-10-25T08:00:00Z")
+
+    def test_day_axis_is_local_days_ending_today(self):
+        axis = bucket_axis("day", 7, now=FIXED_NOW)
+        self.assertEqual(len(axis), 7)
+        self.assertEqual(axis[-1], "2026-10-26")     # FIXED_NOW 的本地日期
+        self.assertEqual(axis[0], "2026-10-20")
+        self.assertEqual(list(axis), sorted(axis))
+
+    def test_appends_buckets_beyond_axis(self):
+        # UTC 日桶晚于本地日（西半球时区傍晚进入次 UTC 日）→ 追加到轴尾
+        axis = bucket_axis("day", 7, now=FIXED_NOW,
+                           labels=("2026-10-27T00:00:00Z",))
+        self.assertEqual(len(axis), 8)
+        self.assertEqual(axis[-1], "2026-10-27")
+        # 小时桶同理
+        axis = bucket_axis("hour", 24, now=FIXED_NOW,
+                           labels=("2026-10-26T08:00:00Z",))
+        self.assertEqual(len(axis), 25)
+        self.assertEqual(axis[-1], "2026-10-26T08:00:00Z")
+
+    def test_labels_inside_axis_do_not_extend(self):
+        axis = bucket_axis("hour", 24, now=FIXED_NOW,
+                           labels=("2026-10-26T06:00:00Z",
+                                   "2026-10-26T06:00:00Z"))
+        self.assertEqual(len(axis), 24)
 
 
 if __name__ == "__main__":

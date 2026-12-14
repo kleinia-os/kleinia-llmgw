@@ -52,8 +52,7 @@ APP_ID = "io.kleinia.ModelGateway"
 VERSION = GLM_VERSION
 WINDOW_TITLE = "Model Gateway"   # msgid（侧栏/窗口标题经 _() 翻译）
 
-# 优先级/权重调度在 Sources 的编辑表单里配置（Scheduling 组）；
-# 路由页曾是同一组参数的第二入口，已并入后移除。
+# 优先级/权重调度在 Sources 的编辑表单里配置（Scheduling 组）。
 PAGE_CLASSES = (OverviewPage, SourcesPage, ModelsPage, KeysPage,
                 UsagePage, LogsPage)
 
@@ -109,7 +108,7 @@ class MainWindow(Adw.ApplicationWindow):
         backend.connect("keys-changed", lambda *a: self._refresh(
             "keys", "overview"))
         backend.connect("usage-changed", lambda *a: self._refresh(
-            "usage", "overview"))
+            "usage", "overview", "logs"))
         backend.connect("prices-changed", lambda *a: self._refresh(
             "models", "usage", "overview"))
         backend.connect("source-health", self._on_source_health)
@@ -249,6 +248,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.side_title.set_subtitle(_("Disconnected"))
 
     def _on_retry(self, banner):
+        # 副标题先回“连接中”：连接成功（同步信号或稍后回调）会覆盖为后端信息
+        self.side_title.set_subtitle(_("Connecting…"))
         self.backend.reconnect()
         self.toast(_("Reconnecting…"))
 
@@ -259,14 +260,16 @@ class MainWindow(Adw.ApplicationWindow):
         self._refresh("sources", "overview")
 
     def _on_quota_warning(self, _b, ident, window, pct):
-        # real 后端：ident 形如 key:<名>/aid:<aid>；pct 为分数（0-1）
-        name = ident.split(":", 1)[1] if ":" in ident else ident
+        # ident 形如 key:<名>/aid:<aid>（mock 直接给 key 名）；pct 为分数（0-1）
+        kind, _sep, name = ident.partition(":")
+        if not name:
+            kind, name = "key", ident
         pct = pct * 100.0 if 0 < pct <= 1.0 else pct
-        text = _("%s has used %squota: %.0f%%") % (
-            name, {"daily": _("daily"), "daily_tokens": _("daily"),
-                   "tpm": _("TPM "), "rpm": _("RPM ")}.get(
-                window, window + " "),
-            pct)
+        text = _('%s "%s" has used %.0f%% of its %s quota') % (
+            {"key": _("Key"), "aid": _("AID")}.get(kind, _("Key")),
+            name, pct,
+            {"daily": _("daily"), "daily_tokens": _("daily"),
+             "tpm": _("TPM"), "rpm": _("RPM")}.get(window, window))
         self.push_alert("quota", text)
         self.notify_user(_("Model gateway quota warning"), text)
         self._refresh("usage", "keys", "overview")

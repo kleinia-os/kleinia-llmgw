@@ -22,7 +22,7 @@ except ValueError:
 gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gtk  # noqa: E402
 
-from widgets import button_row, confirm_async  # noqa: E402
+from widgets import button_row, confirm_async, set_form_content  # noqa: E402
 from i18n import _  # noqa: E402
 from backend import BackendError  # noqa: E402
 
@@ -149,17 +149,19 @@ class ModelsPage:
         dialog.present(self.win.window)
 
 
-class PriceDialog(Adw.PreferencesDialog):
-    """单模型定价编辑：四分量 ×（启用开关 + 单价输入）、保存、清除定价。"""
+class PriceDialog(Adw.Dialog):
+    """单模型定价编辑：四分量 ×（启用开关 + 单价输入）、保存、清除定价。
+
+    保存按钮固定在底栏（不随内容滚动）；清除定价是页内的破坏性次操作。
+    """
 
     def __init__(self, win, backend, alias, price=None):
         super().__init__(title=_("Price: %s") % alias)
         self.win = win
         self.backend = backend
         self.alias = alias
-        self.set_size_request(480, -1)
+        self.set_content_width(480)
         page = Adw.PreferencesPage()
-        self.add(page)
 
         group = Adw.PreferencesGroup(
             title=alias,
@@ -187,19 +189,15 @@ class PriceDialog(Adw.PreferencesDialog):
 
         page.add(group)
 
-        # 提交按钮独立分组：与输入行同组会被 boxed-list 连成一整块
-        save_group = Adw.PreferencesGroup()
-        save_group.add(button_row(
-            _("Save changes"), self._on_save,
-            icon="object-select-symbolic", css_class="suggested-action"))
-        page.add(save_group)
-
         if price is not None:
             remove_group = Adw.PreferencesGroup()
             remove_group.add(button_row(
                 _("Remove price"), self._on_remove,
                 icon="user-trash-symbolic", css_class="destructive-action"))
             page.add(remove_group)
+
+        self.action_button = set_form_content(self, page, _("Save changes"),
+                                              self._on_save)
 
     def _collect(self):
         """→ (components dict, err)。开关关=分量未启用（不出现在 dict）。"""
@@ -222,7 +220,7 @@ class PriceDialog(Adw.PreferencesDialog):
             return None, _("At least one price component must be enabled")
         return components, None
 
-    def _on_save(self, row):
+    def _on_save(self):
         components, err = self._collect()
         if err:
             self.win.toast(err)
@@ -235,7 +233,7 @@ class PriceDialog(Adw.PreferencesDialog):
         self.win.toast(_("Price saved: %s") % self.alias)
         self.close()
 
-    def _on_remove(self, row):
+    def _on_remove(self):
         def done(ok):
             if not ok:
                 return

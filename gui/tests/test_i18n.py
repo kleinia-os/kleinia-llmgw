@@ -102,7 +102,7 @@ class I18nCoverageTest(unittest.TestCase):
 
     FILES = ["main.py", "backend.py", "fmt.py", "widgets.py",
              "pages/overview.py", "pages/sources.py", "pages/models.py",
-             "pages/keys.py", "pages/usage.py"]
+             "pages/keys.py", "pages/usage.py", "pages/logs.py"]
 
     def _used_msgids(self):
         used = set()
@@ -127,13 +127,36 @@ class I18nCoverageTest(unittest.TestCase):
                          "zh_CN 表缺少译文: %r" % missing)
 
     def test_rendering_msgids_covered(self):
-        """经变量传入 _() 的固定 msgid（状态/分段/列名/页名）也在表内。"""
+        """经变量传入 _() 的固定 msgid（状态/分段/列名/页名/选择器标签/
+        确认框文案）也在表内。"""
         table = i18n._TRANSLATIONS["zh_CN"]
         for msgid in ("healthy", "degraded", "cooling", "down", "disabled",
                       "unknown", "input", "output", "cache read",
                       "Overview", "Sources", "Models", "Apps and Keys",
-                      "Usage", "Model Gateway",
-                      "active", "suspended", "revoked"):
+                      "Usage", "Call logs", "Model Gateway",
+                      "active", "suspended", "revoked",
+                      # 概览/用量选择器
+                      "24 hours", "7 days", "30 days", "All time",
+                      "Request count", "Token",
+                      "By app", "By model", "By source", "By agent",
+                      # 日志页筛选
+                      "Filters", "Status", "All", "OK", "Errors",
+                      # key 操作确认框（keys.ACTIONS）
+                      "Suspend key?", "Resume key", "Resume using this key?",
+                      "Revoke key?",
+                      "Requests from apps holding this key will be "
+                      "rejected (401).",
+                      "Revocation cannot be undone; apps holding this key "
+                      "stop working immediately.",
+                      # 连接横幅 / 配额告警 / 健康原因 / 估算标记
+                      "llmgwd is not running on the system bus",
+                      '%s "%s" has used %.0f%% of its %s quota',
+                      "probes kept failing", "recovered",
+                      "Testing %s…", "Found %d models", "Probe failed",
+                      "%s enabled", "%s disabled",
+                      "Token counts are local estimates: the upstream "
+                      "reported no usage.",
+                      "Key", "AID"):
             self.assertIn(msgid, table, "缺 %r" % msgid)
 
 

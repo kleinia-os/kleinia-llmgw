@@ -10,7 +10,9 @@
   「自定义映射（可选）」组——仅当同一模型在上游叫不同名字时才需要；
   「添加映射」ButtonRow + 行 [别名 entry → 上游 entry + trash]。
   _collect() 合并两组，跨组别名去重报错；编辑预填按 alias==upstream 分流。
-添加与编辑走同一个 SourceFormDialog；API 密钥留空（编辑模式）= 保持现有。"""
+添加与编辑走同一个 SourceFormDialog；API 密钥留空（编辑模式）= 保持现有。
+TestSource 由守护进程向上游发请求（最长 10s），一律经
+probe_source_async 在工作线程执行。"""
 
 import gi
 
@@ -23,7 +25,8 @@ from gi.repository import Adw, Gtk  # noqa: E402
 
 from widgets import (HealthDot, HEALTH_LABELS, button_row, menu_button,  # noqa: E402
                      make_entry_row, make_password_row, make_spin_row,
-                     make_switch_row, confirm_async)
+                     make_switch_row, confirm_async, set_form_content,
+                     probe_source_async)
 from i18n import _  # noqa: E402
 from backend import (SOURCE_TYPES, SOURCE_TYPE_LABELS,  # noqa: E402
                      BackendError)
@@ -130,17 +133,7 @@ class SourcesPage:
     def _test_source(self, source_id):
         source = self._sources.get(source_id)
         name = source.name if source else str(source_id)
-        try:
-            result = self.backend.test_source(source_id)
-        except BackendError as err:
-            self.win.toast(_("Test of %s failed: %s") % (name, err.message))
-            return
-        if result.get("ok"):
-            self.win.toast(_("%s reachable, %d ms latency")
-                           % (name, result.get("latency_ms", 0)))
-        else:
-            self.win.toast(_("Probe failed: %s")
-                           % (result.get("detail", "")))
+        probe_source_async(self.win, self.backend, source_id, name)
 
     def _confirm_remove(self, source_id):
         source = self._sources.get(source_id)
@@ -272,18 +265,8 @@ class SourceDetailDialog(Adw.Dialog):
     def _on_test(self, row):
         if self.source is None:
             return
-        try:
-            result = self.backend.test_source(self.source.id)
-        except BackendError as err:
-            self.win.toast(_("Test of %s failed: %s")
-                           % (self.source.name, err.message))
-            return
-        if result.get("ok"):
-            self.win.toast(_("%s reachable, %d ms latency")
-                           % (self.source.name, result.get("latency_ms", 0)))
-        else:
-            self.win.toast(_("Probe failed: %s")
-                           % (result.get("detail", "")))
+        probe_source_async(self.win, self.backend,
+                           self.source.id, self.source.name)
 
     def _on_remove(self, row):
         if self.source is None:
@@ -308,12 +291,13 @@ class SourceDetailDialog(Adw.Dialog):
                       _("Delete"), done, destructive=True)
 
 
-class SourceFormDialog(Adw.PreferencesDialog):
+class SourceFormDialog(Adw.Dialog):
     """添加/编辑共用表单（两组模型配置，见模块 docstring）。
 
     添加模式：edit_source=None → add_source；
     编辑模式：预填全部字段（模型按 alias==upstream 分流到两组），
     密钥留空 = 保持现有（update_source 逐字段 PATCH）。
+    主操作按钮（添加 / 保存更改）固定在底栏，表单再长也不用滚动去找。
     """
 
     def __init__(self, win, backend, edit_source=None, on_saved=None):
@@ -326,14 +310,13 @@ class SourceFormDialog(Adw.PreferencesDialog):
         self.on_saved = on_saved
         self._model_rows = []     # [(Adw.ActionRow, name)]
         self._map_rows = []       # [dict(row, alias_entry, upstream_entry)]
-        self.set_size_request(470, -1)
+        self.set_content_width(470)
         self.build()
 
     # ------------------------------------------------------------------
     def build(self):
         src = self.source
         page = Adw.PreferencesPage()
-        self.add(page)
 
         # ---- 基本信息 --------------------------------------------------
         basic = Adw.PreferencesGroup(title=_("Basic information"))
@@ -420,13 +403,10 @@ class SourceFormDialog(Adw.PreferencesDialog):
                 else:
                     self._add_mapping_row(m.alias, m.upstream)
 
-        # ---- 提交 ----------------------------------------------------------
-        submit_group = Adw.PreferencesGroup()
-        submit_group.add(button_row(
-            _("Save changes") if self.editing else _("Add"),
-            self._on_submit, icon="object-select-symbolic",
-            css_class="suggested-action"))
-        page.add(submit_group)
+        # ---- 提交：底栏主操作（固定，不随表单滚动） --------------------------
+        self.action_button = set_form_content(
+            self, page, _("Save changes") if self.editing else _("Add"),
+            self._on_submit)
 
     # ------------------------------------------------------------------
     # 模型组行管理
@@ -551,7 +531,7 @@ class SourceFormDialog(Adw.PreferencesDialog):
             spec["api_key"] = key
         return spec, None
 
-    def _on_submit(self, row):
+    def _on_submit(self):
         spec, err = self._collect()
         if err:
             self.win.toast(err)

@@ -4,6 +4,8 @@
 
   筛选（ident/模型/来源/状态/时间窗，每行一个自描述 ComboRow）
   + 可点表头排序（本页内）+ 分页（50/页）+ 点击行看完整详情。
+  时间列是本地绝对时刻（非当天带日期）；状态列给短标签（ok 或错误类型）；
+  本地估算的 token 数以 ≈ 标记。
   数据走 Usage1.Logs（守护进程侧过滤/分页，返回行数+总数）。
 """
 
@@ -19,7 +21,7 @@ except ValueError:
 gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
-from fmt import fmt_int, fmt_tokens, fmt_latency, fmt_rel_time, fmt_cost  # noqa: E402
+from fmt import fmt_int, fmt_tokens, fmt_latency, fmt_clock_time, fmt_cost  # noqa: E402
 from widgets import ColorDot  # noqa: E402
 from i18n import _  # noqa: E402
 from backend import BackendError  # noqa: E402
@@ -40,12 +42,13 @@ class LogItem(GObject.Object):
         self.row = row
         now = now or time.time()
         self.prop_ts = row.ts
-        self.prop_time = fmt_rel_time(row.ts, now)
+        self.prop_time = fmt_clock_time(row.ts, now)
         self.prop_ident = row.ident
         self.prop_model = row.model
         self.prop_in = row.in_tokens
         self.prop_out = row.out_tokens
         self.prop_latency = row.latency_ms
+        self.prop_estimated = bool(row.estimated)
 
     # GObject 属性（列排序表达式用；ts=int 毫秒避免浮点 sorter 兼容问题）
     prop_ts = GObject.Property(type=int)
@@ -55,6 +58,7 @@ class LogItem(GObject.Object):
     prop_in = GObject.Property(type=int)
     prop_out = GObject.Property(type=int)
     prop_latency = GObject.Property(type=int)
+    prop_estimated = GObject.Property(type=bool, default=False)
 
 
 class LogsPage:
@@ -166,7 +170,9 @@ class LogsPage:
         def expr(prop):
             return Gtk.PropertyExpression.new(LogItem, None, prop)
 
-        self._add_text_column(_("time"), "prop_time", 92,
+        # 时间列 "10-28 14:00:05"（非当天带日期）需要 ~120px；状态列放得下
+        # 最长的错误类型（context_length / upstream_error），不省略
+        self._add_text_column(_("time"), "prop_time", 120,
                               sorter=Gtk.NumericSorter.new(expr("prop_ts")))
         self._add_text_column(_("ident"), "prop_ident", 110,
                               sorter=Gtk.StringSorter.new(expr("prop_ident")))
@@ -175,12 +181,15 @@ class LogsPage:
             sorter=Gtk.StringSorter.new(expr("prop_model")))
         model_col.set_expand(True)
         self._add_num_column(_("in"), "prop_in",
-                             sorter=Gtk.NumericSorter.new(expr("prop_in")))
+                             sorter=Gtk.NumericSorter.new(expr("prop_in")),
+                             mark_estimate=True)
         self._add_num_column(_("out"), "prop_out",
-                             sorter=Gtk.NumericSorter.new(expr("prop_out")))
+                             sorter=Gtk.NumericSorter.new(expr("prop_out")),
+                             mark_estimate=True)
         self._add_num_column(_("latency"), "prop_latency",
                              sorter=Gtk.NumericSorter.new(
-                                 expr("prop_latency")))
+                                 expr("prop_latency")),
+                             format_value=fmt_latency)
         self._add_status_column(_("status"))
 
         self.sort_model = Gtk.SortListModel(model=self.items,
@@ -215,15 +224,27 @@ class LogsPage:
         self.view.append_column(col)
         return col
 
-    def _add_num_column(self, title, prop, sorter=None):
+    def _add_num_column(self, title, prop, sorter=None, format_value=fmt_int,
+                        mark_estimate=False):
+        """右对齐数值列。mark_estimate=True（token 列）时本地估算的行
+        显示 "≈ 1.2K" 并带说明 tooltip。"""
+
         def setup(_f, li):
             label = Gtk.Label(xalign=1.0)
             li.set_child(label)
 
         def bind(_f, li):
-            value = getattr(li.get_item(), prop)
-            li.get_child().set_text(
-                fmt_latency(value) if title == _("latency") else fmt_int(value))
+            item = li.get_item()
+            label = li.get_child()
+            text = format_value(getattr(item, prop))
+            if mark_estimate and item.prop_estimated:
+                label.set_text("≈ " + text)
+                label.set_tooltip_text(
+                    _("Token counts are local estimates: the upstream "
+                      "reported no usage."))
+            else:
+                label.set_text(text)
+                label.set_tooltip_text(None)
 
         factory = Gtk.SignalListItemFactory()
         factory.connect("setup", setup)
@@ -235,6 +256,8 @@ class LogsPage:
         return col
 
     def _add_status_column(self, title):
+        """状态列：色点 + 短标签（ok / 错误类型）；超长时换行，不截断。"""
+
         def setup(_f, li):
             box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
             box.set_halign(Gtk.Align.END)
@@ -251,7 +274,7 @@ class LogsPage:
                 child = nxt
             box.append(ColorDot("error" if item.row.is_error else "success"))
             label = Gtk.Label(label=item.row.error_kind or item.row.status,
-                              ellipsize=Pango.EllipsizeMode.END)
+                              wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR)
             label.set_tooltip_text(item.row.status)
             box.append(label)
 
@@ -259,7 +282,7 @@ class LogsPage:
         factory.connect("setup", setup)
         factory.connect("bind", bind)
         col = Gtk.ColumnViewColumn(title=title, factory=factory, resizable=True)
-        col.set_fixed_width(110)
+        col.set_fixed_width(170)
         self.view.append_column(col)
 
     def _on_row_activated(self, view, position):
@@ -322,9 +345,8 @@ class LogsPage:
         except BackendError:
             rows, total = [], 0
         self._total = total
-        now = time.time()
         self.items.splice(0, self.items.get_n_items(),
-                          [LogItem(r, now) for r in rows])
+                          [LogItem(r, self.backend.now()) for r in rows])
         shown = self.items.get_n_items()
         start = self._page * PAGE_SIZE + 1 if total else 0
         self.pager_label.set_text(
@@ -377,8 +399,14 @@ class LogDetailDialog(Adw.Dialog):
         add(main, _("source"), row.source or "—")
 
         tokens = group(_("Tokens"))
-        add(tokens, _("in"), fmt_tokens(row.in_tokens))
-        add(tokens, _("out"), fmt_tokens(row.out_tokens))
+        if row.estimated:
+            tokens.set_description(
+                _("Token counts are local estimates: the upstream reported "
+                  "no usage."))
+        # 估算行只有 in/out 是估算值（缓存/推理分量为 0），以 ≈ 标记
+        approx = "≈ " if row.estimated else ""
+        add(tokens, _("in"), approx + fmt_tokens(row.in_tokens))
+        add(tokens, _("out"), approx + fmt_tokens(row.out_tokens))
         add(tokens, _("cache read"), fmt_tokens(row.cache_read))
         add(tokens, _("cache write"), fmt_tokens(row.cache_write))
         add(tokens, _("Reasoning"), fmt_tokens(row.reasoning))

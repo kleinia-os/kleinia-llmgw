@@ -12,13 +12,16 @@ GTK4 绘制回调的 cairo 上下文已按设备缩放，HiDPI 自动正确。
   * HealthDot/ColorDot  色点（语义色）
   * Sparkline           KPI 卡迷你趋势线
   * KpiCard             KPI 卡：标题 + 大数值 + 环比角标 + sparkline
-  * TrendChart          面积折线主趋势图（悬停数值）
-  * StackedBarChart     堆叠柱状图 + stack_legend 图例
+  * TrendChart          面积折线主趋势图（悬停数值）；x 轴按固定时间轴铺桶
+  * StackedBarChart     堆叠柱状图 + stack_legend 图例；x 轴同上
   * BarChart            横条排行（可点击选中，row-activated 信号）
   * confirm_async / menu_button / 表单行构造器 / 文本解析
+  * set_form_content    对话框骨架：标题栏 + 可滚动页 + 固定底栏主操作
+  * probe_source_async  TestSource 在工作线程执行，结果回 UI 线程提示
 """
 
 import math
+import threading
 
 import gi
 
@@ -27,9 +30,10 @@ try:
 except ValueError:  # 新 typelib 工具链（libadwaita 1.10）版本号注册为 "1"
     gi.require_version("Adw", "1")
 gi.require_version("Gtk", "4.0")
+gi.require_version("GLib", "2.0")
 gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
-from gi.repository import Adw, GObject, Gtk, Pango, PangoCairo  # noqa: E402
+from gi.repository import Adw, GLib, GObject, Gtk, Pango, PangoCairo  # noqa: E402
 try:
     from gi.repository import Gdk  # noqa: E402
 except ImportError:  # pragma: no cover
@@ -37,6 +41,7 @@ except ImportError:  # pragma: no cover
 
 from fmt import fmt_int, fmt_bucket_label  # noqa: E402
 from i18n import _  # noqa: E402
+from backend import BackendError  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # 卡片内边距：libadwaita 的 "card" 样式类只给背景/圆角/边框，不含 padding，
@@ -291,8 +296,9 @@ class KpiCard(Gtk.Box):
 # ---------------------------------------------------------------------------
 # 绘制文本工具（Pango 布局 + cairo 前景色；颜色由调用方传入）
 # ---------------------------------------------------------------------------
-def draw_text(cr, text, x, y, color, align_left=True, small=False):
-    """文本绘制；small 用 8pt 标记，颜色走 color(r,g,b,a)。"""
+def draw_text(cr, text, x, y, color, align="left", small=False):
+    """文本绘制；small 用 8pt 标记，颜色走 color(r,g,b,a)。
+    align：x 是文本的左端 / 中心 / 右端。"""
     layout = PangoCairo.create_layout(cr)
     safe = str(text).replace("&", "&amp;").replace("<", "&lt;")
     if small:
@@ -300,18 +306,56 @@ def draw_text(cr, text, x, y, color, align_left=True, small=False):
     else:
         layout.set_text(str(text))
     w, h = layout.get_pixel_size()
+    if align == "right":
+        x -= w
+    elif align == "center":
+        x -= w / 2.0
     cr.set_source_rgba(*color)
-    cr.move_to(x if align_left else x - w, y - h / 2.0)
+    cr.move_to(x, y - h / 2.0)
     PangoCairo.show_layout(cr, layout)
     return w, h
+
+
+# ---------------------------------------------------------------------------
+# 图表 x 轴：rows=[(轴键, …)] 已按固定时间轴铺满（缺失桶补零），每个下标
+# 就是时间轴上的一个槽位；标签取均匀至多 6 个，小时轴另标出跨日的 00:00 桶
+# （与之相邻的均匀刻度让位，避免文字重叠）。
+# ---------------------------------------------------------------------------
+MAX_AXIS_LABELS = 6
+
+
+def axis_label_indices(rows, bucket_kind):
+    n = len(rows)
+    if n <= MAX_AXIS_LABELS:
+        return list(range(n))
+    steps = MAX_AXIS_LABELS - 1
+    picks = [round(i * (n - 1) / steps) for i in range(steps + 1)]
+    if bucket_kind == "hour":
+        midnights = [i for i, (label, *_rest) in enumerate(rows)
+                     if fmt_bucket_label(label, "hour") == "00:00"]
+        picks = [i for i in picks
+                 if all(abs(i - midnight) > 1 for midnight in midnights)]
+        picks += midnights
+    return sorted(set(picks))
+
+
+def axis_label_align(index, count):
+    """轴标签对齐：首槽左对齐贴绘图区左边、末槽右对齐贴右边，其余居中——
+    右对齐的首槽标签会被绘图区左缘裁掉一半。"""
+    if index == 0:
+        return "left"
+    if index == count - 1:
+        return "right"
+    return "center"
 
 
 # ---------------------------------------------------------------------------
 # TrendChart — 面积折线主趋势图
 # ---------------------------------------------------------------------------
 class TrendChart(Gtk.DrawingArea):
-    """series=[(label, value)]；强调色折线 + 同色低透明面积 + 极淡水平线，
-    悬停（motion controller）显示圆点与 tooltip 数值。"""
+    """series=[(轴键, value)]：强调色折线 + 同色低透明面积 + 极淡水平线，
+    悬停（motion controller）显示圆点与 tooltip 数值。轴键经
+    fmt_bucket_label 按本地时间标注。"""
 
     def __init__(self, format_value=None, bucket_kind="hour"):
         super().__init__()
@@ -355,7 +399,7 @@ class TrendChart(Gtk.DrawingArea):
         if 0 <= best < len(self._rows):
             label, value = self._rows[best]
             self.set_tooltip_text("%s · %s" % (
-                fmt_bucket_label(label), self._format(value)))
+                fmt_bucket_label(label, self._bucket_kind), self._format(value)))
 
     def _on_leave(self, controller):
         self._hover_index = -1
@@ -367,7 +411,7 @@ class TrendChart(Gtk.DrawingArea):
         dim_fg = theme_color(self, None, dim=True)
         if not self._rows:
             draw_text(cr, _("No data"), width / 2.0, height / 2.0,
-                      dim_fg, align_left=False, small=True)
+                      dim_fg, align="center", small=True)
             return
         pad_l, pad_r, pad_t, pad_b = 6.0, 44.0, 8.0, 18.0
         plot_w = max(10.0, width - pad_l - pad_r)
@@ -394,21 +438,11 @@ class TrendChart(Gtk.DrawingArea):
             cr.line_to(pad_l + plot_w, y)
             cr.stroke()
             draw_text(cr, self._format(vmax * frac), width - 4, y,
-                      dim_fg, align_left=False, small=True)
+                      dim_fg, align="right", small=True)
 
-        # 面积 + 折线（单点窗口画不出折线，画一个点避免“空图”观感）
+        # 面积 + 折线
         points = [(_px(i), _py(v)) for i, v in enumerate(values)]
         accent = theme_color(self, "accent_color")
-        if len(points) == 1:
-            px, py = points[0]
-            cr.set_source_rgba(accent[0], accent[1], accent[2],
-                               accent[3] * 0.25)
-            cr.arc(px, py, 14, 0, 2 * math.pi)
-            cr.fill()
-            cr.set_source_rgba(*accent)
-            cr.arc(px, py, 3.6, 0, 2 * math.pi)
-            cr.fill()
-            return
         cr.move_to(*points[0])
         for point in points[1:]:
             cr.line_to(*point)
@@ -424,13 +458,13 @@ class TrendChart(Gtk.DrawingArea):
         cr.set_source_rgba(*accent)
         cr.stroke()
 
-        # x 轴标签（首/中/尾，避免拥挤）
+        # x 轴标签（本地时间）
         n = len(points)
-        label_idx = sorted({0, n // 2, n - 1})
-        for i in label_idx:
-            draw_text(cr, fmt_bucket_label(self._rows[i][0]),
-                      min(max(_px(i), 14), width - pad_r), height - 6,
-                      dim_fg, align_left=False, small=True)
+        for i in axis_label_indices(self._rows, self._bucket_kind):
+            align = axis_label_align(i, n)
+            x = {"left": pad_l, "right": pad_l + plot_w}.get(align, _px(i))
+            draw_text(cr, fmt_bucket_label(self._rows[i][0], self._bucket_kind),
+                      x, height - 6, dim_fg, align=align, small=True)
 
         # 悬停指示
         for point in points:
@@ -452,20 +486,24 @@ class TrendChart(Gtk.DrawingArea):
 # StackedBarChart — 堆叠柱状图（每桶 input/output[/cache] 分段）
 # ---------------------------------------------------------------------------
 class StackedBarChart(Gtk.DrawingArea):
-    """rows=[(label, [seg1, seg2, (seg3)])]；分段色见 STACK_SEGMENTS。"""
+    """rows=[(轴键, [seg1, seg2, (seg3)])]：每个下标是固定时间轴上的一个
+    槽位（缺失桶补零），分段色见 STACK_SEGMENTS，标签按本地时间。"""
 
-    def __init__(self, format_value=None):
+    def __init__(self, format_value=None, bucket_kind="hour"):
         super().__init__()
         self._rows = []
         self._format = format_value or fmt_int
+        self._bucket_kind = bucket_kind
         self.set_content_height(190)
         self.set_hexpand(True)
         self.set_draw_func(self._draw, None)
 
-    def set_rows(self, rows, format_value=None):
+    def set_rows(self, rows, format_value=None, bucket_kind=None):
         self._rows = list(rows or [])
         if format_value is not None:
             self._format = format_value
+        if bucket_kind is not None:
+            self._bucket_kind = bucket_kind
         self.queue_draw()
 
     def do_measure(self, orientation, for_size):
@@ -477,7 +515,7 @@ class StackedBarChart(Gtk.DrawingArea):
         dim_fg = theme_color(self, None, dim=True)
         if not self._rows:
             draw_text(cr, _("No data"), width / 2.0, height / 2.0,
-                      dim_fg, align_left=False, small=True)
+                      dim_fg, align="center", small=True)
             return
         pad_l, pad_r, pad_t, pad_b = 6.0, 52.0, 6.0, 18.0
         plot_w = max(10.0, width - pad_l - pad_r)
@@ -491,6 +529,7 @@ class StackedBarChart(Gtk.DrawingArea):
         max_segs = max((len(segs) for _, segs in self._rows), default=2)
         seg_colors = [_semantic(self, kind)
                       for kind in STACK_SEGMENTS[:max(2, max_segs)]]
+        label_idx = set(axis_label_indices(self._rows, self._bucket_kind))
         for i, (label, segs) in enumerate(self._rows):
             cx = pad_l + slot * (i + 0.5)
             y_bottom = pad_t + plot_h
@@ -504,12 +543,13 @@ class StackedBarChart(Gtk.DrawingArea):
                 cr.rectangle(cx - bar_w / 2.0, y_top - seg_h, bar_w, seg_h)
                 cr.fill()
                 y_top -= seg_h
-            n_idx = sorted({0, n // 2, n - 1})
-            if i in n_idx:
-                draw_text(cr, fmt_bucket_label(label), cx, height - 6,
-                          dim_fg, align_left=False, small=True)
+            if i in label_idx:
+                align = axis_label_align(i, n)
+                x = {"left": pad_l, "right": pad_l + plot_w}.get(align, cx)
+                draw_text(cr, fmt_bucket_label(label, self._bucket_kind),
+                          x, height - 6, dim_fg, align=align, small=True)
         draw_text(cr, self._format(vmax), width - 4, pad_t + 4,
-                  dim_fg, align_left=False, small=True)
+                  dim_fg, align="right", small=True)
 
 
 def stack_legend(names=None, kinds=None):
@@ -649,27 +689,6 @@ class BarChart(Gtk.DrawingArea):
 
 
 # ---------------------------------------------------------------------------
-# StatCard（兼容保留）
-# ---------------------------------------------------------------------------
-class StatCard(Gtk.Box):
-    def __init__(self, title, value="—"):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        self.add_css_class("card")
-        self.add_css_class("padded-card")
-        self.set_margin_top(6)
-        self.set_margin_bottom(6)
-        self.title_label = Gtk.Label(label=title, halign=Gtk.Align.START)
-        self.title_label.add_css_class("dim-label")
-        self.value_label = Gtk.Label(label=value, halign=Gtk.Align.START)
-        self.value_label.add_css_class("title-2")
-        self.append(self.title_label)
-        self.append(self.value_label)
-
-    def set_value(self, text):
-        self.value_label.set_text(str(text))
-
-
-# ---------------------------------------------------------------------------
 # stat_cell — 卡片内统计单元（小标题 + 数值），用量页延迟/缓存卡用
 # ---------------------------------------------------------------------------
 def stat_cell(caption, value="…"):
@@ -781,24 +800,14 @@ def make_switch_row(title, active, subtitle=""):
     return Adw.SwitchRow(title=title, subtitle=subtitle, active=active)
 
 
-def make_textview_row(title, subtitle, height=110):
-    """整行多行文本输入（key 白名单逐行输入）。
+def make_textview_group(title, subtitle, height=110):
+    """整组多行文本输入（key 白名单逐行输入）→ (group, textview)。
 
-    长内容输入放 ActionRow 的 suffix 会挤成右侧一个窄胖框；这里标题/提示
-    在上、文本框占满整行。返回 (widget, textview)，widget 直接加进
-    PreferencesGroup。
+    标题与提示是 PreferencesGroup 的头部，文本框作为组的直接子件占满整组。
+    组内非 PreferencesRow 的子件排在行列表之后，所以需要与其它行排定
+    先后顺序的多行输入必须单独成组。
     """
-    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-    box.set_margin_top(6)
-    heading = Gtk.Label(label=title, halign=Gtk.Align.START)
-    heading.add_css_class("heading")
-    box.append(heading)
-    if subtitle:
-        hint = Gtk.Label(label=subtitle, halign=Gtk.Align.START, xalign=0,
-                         wrap=True)
-        hint.add_css_class("dim-label")
-        hint.add_css_class("caption")
-        box.append(hint)
+    group = Adw.PreferencesGroup(title=title, description=subtitle)
     scrolled = Gtk.ScrolledWindow(height_request=height, hexpand=True)
     scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
     textview = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
@@ -808,8 +817,74 @@ def make_textview_row(title, subtitle, height=110):
     textview.set_right_margin(8)
     textview.add_css_class("card")
     scrolled.set_child(textview)
-    box.append(scrolled)
-    return box, textview
+    group.add(scrolled)
+    return group, textview
+
+
+# ---------------------------------------------------------------------------
+# 表单对话框骨架：主操作固定在底栏
+# ---------------------------------------------------------------------------
+def set_form_content(dialog, page, action_label, on_activated):
+    """Adw.Dialog 内容 = 标题栏 + 可滚动的 PreferencesPage + 底栏主操作按钮。
+
+    底栏在 ToolbarView 的滚动区之外：表单再长（或窗口再矮）保存/发放按钮
+    始终可见；对话框高度跟随内容、上限为父窗口高度，内容自行滚动。宽度由
+    调用方 ``set_content_width()`` 指定——不要用 ``set_size_request(w, -1)``：
+    它会在布局前快照内容尺寸并关闭 follows-content-size，短表单会被拉到
+    窗口高度。on_activated() 在点击按钮时回调。
+    返回主操作按钮（对话框以 ``self.action_button`` 持有，同页面层的
+    add_button/issue_button 惯例）。
+    """
+    button = Gtk.Button(label=action_label, hexpand=True)
+    button.add_css_class("suggested-action")
+    button.connect("clicked", lambda _b: on_activated())
+    bar = Adw.Clamp(child=button, margin_top=12, margin_bottom=12,
+                    margin_start=12, margin_end=12)
+    toolbar = Adw.ToolbarView()
+    toolbar.add_top_bar(Adw.HeaderBar())
+    toolbar.set_content(page)
+    toolbar.add_bottom_bar(bar)
+    dialog.set_child(toolbar)
+    return button
+
+
+# ---------------------------------------------------------------------------
+# 后台线程执行阻塞型后端调用
+# ---------------------------------------------------------------------------
+def run_off_thread(work, on_done):
+    """``work()`` 放到工作线程执行，完成后在 UI 线程回调
+    ``on_done(result, error)``。
+
+    error 为 None 表示成功；``work`` 抛 ``BackendError`` 时 result 为
+    None、error 为其 message。守护进程侧可能长时间阻塞的调用（如
+    TestSource 最长 10s）必须走这里，直接在 UI 线程调用会卡住界面。
+    """
+    def worker():
+        result, error = None, None
+        try:
+            result = work()
+        except BackendError as err:
+            error = err.message
+        GLib.idle_add(on_done, result, error)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def probe_source_async(win, backend, source_id, name):
+    """TestSource(id) 在工作线程执行：先提示“正在测试”，结果/错误回 UI
+    线程后以 toast 报告（可达与延迟 / 探测失败原因 / 调用失败）。"""
+    win.toast(_("Testing %s…") % name)
+
+    def on_done(result, error):
+        if error is not None:
+            win.toast(_("Test of %s failed: %s") % (name, error))
+        elif result["ok"]:
+            win.toast(_("%s reachable, %d ms latency")
+                      % (name, result.get("latency_ms", 0)))
+        else:
+            win.toast(_("Probe failed: %s") % result.get("detail", ""))
+
+    run_off_thread(lambda: backend.test_source(source_id), on_done)
 
 
 def parse_alias_lines(text):
