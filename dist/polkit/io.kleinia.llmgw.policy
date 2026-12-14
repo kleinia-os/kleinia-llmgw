@@ -12,6 +12,12 @@
     caller of every mutating method; that caller is another identity. polkit
     accepts such a question only from root or from an identity named as the
     action's owner.
+
+    Any user with an active local session is authorized without a password, so
+    the desktop application never prompts. Inactive and remote sessions need
+    an administrator's authentication, and polkit can only ask for it where an
+    authentication agent runs: a plain ssh shell has none, so such a session
+    acts as root instead (root is authorized without polkit being asked).
   -->
 
   <action id="io.kleinia.llmgw.manage">
@@ -22,7 +28,7 @@
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_active>yes</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.owner">unix-user:llmgw</annotate>
   </action>
@@ -35,7 +41,7 @@
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_active>yes</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.owner">unix-user:llmgw</annotate>
   </action>

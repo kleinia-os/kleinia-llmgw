@@ -376,7 +376,8 @@ func TestBusModeWithoutPolkitServesMutations(t *testing.T) {
 
 // TestInstalledPolicyMatchesTheService pins the packaging side of the system
 // bus gate to the code: the policy files name the user of the service unit,
-// the bus name the daemon owns and the authority it asks.
+// the bus name the daemon owns, the authority it asks and the sessions it
+// lets through without a password.
 func TestInstalledPolicyMatchesTheService(t *testing.T) {
 	dist := filepath.Join("..", "..", "dist")
 
@@ -403,7 +404,12 @@ func TestInstalledPolicyMatchesTheService(t *testing.T) {
 	}
 	var actions struct {
 		Action []struct {
-			Id       string `xml:"id,attr"`
+			Id      string `xml:"id,attr"`
+			Allowed struct {
+				Any      string `xml:"allow_any"`
+				Inactive string `xml:"allow_inactive"`
+				Active   string `xml:"allow_active"`
+			} `xml:"defaults"`
 			Annotate []struct {
 				Key   string `xml:"key,attr"`
 				Value string `xml:",chardata"`
@@ -412,6 +418,15 @@ func TestInstalledPolicyMatchesTheService(t *testing.T) {
 	}
 	if err := xml.Unmarshal(policy, &actions); err != nil {
 		t.Fatalf("parse the polkit policy: %v", err)
+	}
+	// An active local session is trusted without a password, so the desktop
+	// application never prompts; every other session authenticates as an
+	// administrator.
+	for _, a := range actions.Action {
+		if d := a.Allowed; d.Active != "yes" || d.Any != "auth_admin" || d.Inactive != "auth_admin" {
+			t.Errorf("polkit action %s allows any=%q inactive=%q active=%q (want auth_admin, auth_admin, yes)",
+				a.Id, d.Any, d.Inactive, d.Active)
+		}
 	}
 	owners := map[string][]string{}
 	for _, a := range actions.Action {
