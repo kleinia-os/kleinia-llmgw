@@ -1,13 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 The Kleinia Authors
 #
-# OCI packaging for kleinia-llmgw: multi-stage build embedding the nfpm-built
-# RPM into a Fedora 44 runtime image.
-#   runtime (default)  fedora:44 + the RPM — runnable gateway image
-#   artifacts          FROM scratch carrying /rpms/*.rpm — the artifact
-#                      consumed by the kleinia assembly repo (artifacts.yml)
-#   just image     ->  localhost/kleinia/kleinia-llmgw:<version> (local store)
-#   just artifact  ->  localhost/kleinia/kleinia-llmgw:rpm (RPM carrier)
+# OCI packaging for kleinia-llmgw: a multi-stage build that produces the RPM
+# with the standard build entry (just package) and ships it in two images.
+#
+#   builder    Fedora with the Go/just/nfpm toolchain; runs `just package`,
+#              leaving the RPM in /src/build-out/
+#   runtime    Fedora with the RPM installed; the entrypoint is llmgwd
+#              listening on 0.0.0.0:8484, state under /var/lib/kleinia/llmgw
+#   artifacts  scratch image carrying /rpms/*.rpm for the image assembly
+#              pipeline
+#
+#   just image     ->  localhost/kleinia/kleinia-llmgw:<version> (runtime)
+#   just artifact  ->  localhost/kleinia/kleinia-llmgw:rpm     (artifacts)
+#
+# The build context carries no .git, so the RPM version cannot be derived
+# inside the builder: it is passed as the PKG_VERSION build argument (both
+# just recipes do it; the build fails when it is empty).
 
 ARG FEDORA_VERSION=44
 FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS builder
@@ -25,17 +34,28 @@ RUN curl -fsSL -o /tmp/just.tgz \
  && curl -fsSL -o /tmp/nfpm.tgz \
       https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz \
  && tar -xzf /tmp/nfpm.tgz -C /usr/local/bin nfpm
+# RPM version, read by the Justfile from the environment.
+ARG PKG_VERSION
+ENV PKG_VERSION=${PKG_VERSION}
 WORKDIR /src
 COPY . .
+RUN test -n "$PKG_VERSION" \
+ || { echo "FATAL: PKG_VERSION build argument is empty: build with --build-arg PKG_VERSION=<version>" >&2; exit 1; }
 RUN just package
 
-FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION}
+FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS runtime
 # no extra runtime deps: the Go binaries link only glibc, present in the base image
 COPY --from=builder /src/build-out/*.rpm /tmp/
-RUN rpm -Uvh /tmp/*.rpm && rm -f /tmp/*.rpm
-ENTRYPOINT ["/usr/bin/llmgwctl"]
+RUN rpm -Uvh /tmp/*.rpm && rm -f /tmp/*.rpm \
+ && mkdir -p /var/lib/kleinia/llmgw
+# No systemd in a plain container: the daemon binds the address itself
+# instead of taking the socket from kleinia-llmgw.socket, and keeps its
+# database, the editable price table and the shared secret under
+# /var/lib/kleinia/llmgw.
+EXPOSE 8484
+ENTRYPOINT ["/usr/bin/llmgwd","--addr","0.0.0.0:8484","--db","/var/lib/kleinia/llmgw/state.db","--prices","/var/lib/kleinia/llmgw/prices.json","--prices-seed","/usr/lib/kleinia/llmgw/prices.json","--internal-token-file","/var/lib/kleinia/llmgw/internal.token"]
 
-# RPM-carrier stage for the kleinia assembly repo (same contract as
-# kleinia-installer): a scratch image whose /rpms/ holds the built packages.
+# RPM carrier for the image assembly pipeline: a scratch image whose /rpms/
+# holds the built package.
 FROM scratch AS artifacts
 COPY --from=builder /src/build-out/*.rpm /rpms/

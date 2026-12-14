@@ -8,4 +8,6 @@ var/
 .git/
 __pycache__/
 *.pyc
+# secrets: key files and the live-test environment never reach the builder layer
 *.key
+*.env

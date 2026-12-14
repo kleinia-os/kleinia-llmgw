@@ -1,6 +1,5 @@
 # build artifacts
 /bin/
-/dist/bin/
 *.test
 
 # unified build interface output (just build / just package)
@@ -17,10 +16,11 @@ test/var/
 *.db-wal
 *.db-shm
 
-# secrets — never commit keys
+# secrets — never commit keys or shared-secret token files
 .env
 test/live.env
 *.key
+*.token
 
 # editor
 .idea/

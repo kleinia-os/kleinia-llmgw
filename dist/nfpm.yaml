@@ -1,5 +1,6 @@
 # RPM packaging declaration. Inputs come only from whitelisted skeleton dirs:
-# ./build-out/ (built by `just build`), dist/systemd/ and prices/.
+# ./build-out/ (built by `just build`), dist/ (systemd units, D-Bus and
+# polkit policy, GUI launcher), prices/ and gui/.
 name: kleinia-llmgw
 arch: amd64
 platform: linux
@@ -14,8 +15,11 @@ description: |
   per-key quotas, SQLite usage accounting and priority+weight routing.
 homepage: https://kleinia.io
 license: Apache-2.0
-# GUI 运行时依赖（Fedora 包名；gtk4/libadwaita 自带 typelib）
-depends:
+# GUI runtime dependencies (Fedora package names; gtk4/libadwaita ship the
+# typelibs). Weak deps only: dnf installs them on desktop images while
+# headless hosts (and the dist/Containerfile image using plain `rpm -Uvh`)
+# stay untouched.
+recommends:
   - gtk4
   - libadwaita
   - python3-gobject
@@ -28,6 +32,14 @@ contents:
     dst: /usr/lib/systemd/system/kleinia-llmgw.service
   - src: dist/systemd/kleinia-llmgw.socket
     dst: /usr/lib/systemd/system/kleinia-llmgw.socket
+  # system-bus policy + polkit actions of the D-Bus management plane
+  - src: dist/dbus/io.kleinia.ModelGateway.conf
+    dst: /usr/share/dbus-1/system.d/io.kleinia.ModelGateway.conf
+  - src: dist/polkit/io.kleinia.llmgw.policy
+    dst: /usr/share/polkit-1/actions/io.kleinia.llmgw.policy
+  # the fixed system user the service runs as (processed by systemd-sysusers)
+  - src: dist/sysusers.d/kleinia-llmgw.conf
+    dst: /usr/lib/sysusers.d/kleinia-llmgw.conf
   - src: prices/prices.json
     dst: /usr/lib/kleinia/llmgw/prices.json
   # ---- GUI 管理应用（io.kleinia.ModelGateway） ----
@@ -36,8 +48,10 @@ contents:
   - src: gui/src/
     dst: /usr/lib/kleinia/llmgw/gui/src
     type: tree
-  - src: gui/data/
-    dst: /usr/lib/kleinia/llmgw/gui/data
+  # bundled icon directory: gui/src/main.py adds <src>/../data/icons to the
+  # icon theme search path for the symbolic page icons Adwaita lacks
+  - src: gui/data/icons/
+    dst: /usr/lib/kleinia/llmgw/gui/data/icons
     type: tree
   - src: gui/io.kleinia.ModelGateway.desktop.in
     dst: /usr/share/applications/io.kleinia.ModelGateway.desktop

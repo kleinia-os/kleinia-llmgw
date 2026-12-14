@@ -1,7 +1,7 @@
 # CI: build/test/package + RPM-in-OCI artifact image, published to ghcr.io
 # on the free GitHub-hosted runners (fork-friendly: pushes from a fork go to
-# the fork's own ghcr namespace; without credentials they are skipped, not
-# failed — see scripts/push.sh).
+# the fork's own ghcr namespace; the push fails when no registry credentials
+# are available — see scripts/push.sh).
 name: ci
 on:
   push:
@@ -64,8 +64,12 @@ jobs:
             gir1.2-gtk-4.0 gir1.2-adw-1 libadwaita-1-0 xvfb
       - name: just build
         run: just build
+      # `just test` runs go vet, the gofmt gate and `go test ./...` before
+      # the GUI suite; they are not repeated as separate steps.
       - name: just test (UI suite under xvfb)
         run: xvfb-run -a just test
+      - name: Go unit tests with the race detector
+        run: go test -race ./...
       # 注意：这里不 `just package`——Ubuntu(glibc 2.39) 编的 RPM 不作分发物，
       # 正式 RPM 一律出自 image job 的 Fedora 44 容器构建（见下方导出步骤）。
 
@@ -74,7 +78,9 @@ jobs:
     # (the builder carries its own toolchain); the runner only drives
     # podman, which ubuntu-latest preinstalls. Skipped on PRs — the
     # pull-request GITHUB_TOKEN cannot push packages.
-    needs: build-test-package
+    # Needs gitleaks: nothing is published while the secret scan has not
+    # passed.
+    needs: [gitleaks, build-test-package]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     if: github.event_name != 'pull_request'
