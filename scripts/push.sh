@@ -14,7 +14,7 @@
 set -euo pipefail
 REG="${KLN_REGISTRY:-ghcr.io/${GITHUB_REPOSITORY_OWNER:-kleinia-os}}"
 IMG="kleinia-llmgw"
-TAG="$(dirname "$0")/version.sh tag"
+TAG="$("$(dirname "$0")/version.sh" tag)"
 
 if ! podman image exists localhost/kleinia/kleinia-llmgw:rpm; then
   echo "FATAL: artifact image not built (run: just artifact)" >&2
