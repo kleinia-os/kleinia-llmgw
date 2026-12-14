@@ -32,7 +32,7 @@
   </requires>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.1.0" date="2026-10-28">
+    <release version="0.2.0" date="2026-12-14">
       <description>
         <p>Management application for llmgwd, the Kleinia system model
            gateway. Six pages: overview (requests, tokens, cost, error rate,

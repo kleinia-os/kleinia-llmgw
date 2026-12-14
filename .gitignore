@@ -1,5 +1,4 @@
 # build artifacts
-/bin/
 *.test
 
 # unified build interface output (just build / just package)

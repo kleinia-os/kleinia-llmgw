@@ -5,6 +5,7 @@ name: kleinia-llmgw
 arch: amd64
 platform: linux
 version: "{{PKG_VERSION}}"
+release: "{{PKG_RELEASE}}"
 section: admin
 priority: optional
 maintainer: The Kleinia Authors <release@kleinia.io>
@@ -17,8 +18,7 @@ homepage: https://kleinia.io
 license: Apache-2.0
 # GUI runtime dependencies (Fedora package names; gtk4/libadwaita ship the
 # typelibs). Weak deps only: dnf installs them on desktop images while
-# headless hosts (and the dist/Containerfile image using plain `rpm -Uvh`)
-# stay untouched.
+# headless hosts stay untouched.
 recommends:
   - gtk4
   - libadwaita
@@ -42,7 +42,7 @@ contents:
     dst: /usr/lib/sysusers.d/kleinia-llmgw.conf
   - src: prices/prices.json
     dst: /usr/lib/kleinia/llmgw/prices.json
-  # ---- GUI 管理应用（io.kleinia.ModelGateway） ----
+  # management application (io.kleinia.ModelGateway)
   - src: dist/kleinia-modelgateway
     dst: /usr/bin/kleinia-modelgateway
   - src: gui/src/
