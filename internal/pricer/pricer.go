@@ -94,7 +94,8 @@ func (p *Pricer) Cost(alias string, u ir.Usage) *float64 {
 	if !ok {
 		return nil
 	}
-	// 前提：启用缓存读价时才从输入里切出；否则缓存读按输入价计。
+	// Cache reads are carved out of the input only when they have a price
+	// of their own; otherwise they are billed at the input price.
 	billedInput := u.InputTokens
 	if mp.CacheReadPerMTok != nil {
 		billedInput -= u.CacheReadTokens

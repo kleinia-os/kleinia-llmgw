@@ -576,12 +576,12 @@ func TestPrices(t *testing.T) {
 		list[0]["cache_write_per_mtok"] != float64(0.175) {
 		t.Errorf("model-a entry wrong: %v", list[0])
 	}
-	// 未启用分量不出现在 wire JSON 里
+	// A component without a price is absent from the JSON on the wire
 	if _, ok := list[1]["cache_read_per_mtok"]; ok {
 		t.Errorf("model-b should not carry cache components: %v", list[1])
 	}
 
-	// 负值 / 空分量拒绝
+	// Negative and empty prices are rejected
 	if err := env.obj.Call("io.kleinia.Models1.SetPrice", 0,
 		"model-x", `{"input_per_mtok":-1}`).Err; err == nil {
 		t.Error("negative price accepted")
@@ -632,14 +632,14 @@ func TestLogsPage(t *testing.T) {
 	if first["req_id"] != "req-0" || first["key_name"] != "app1" {
 		t.Fatalf("newest row wrong: %v", first)
 	}
-	// 错误过滤
+	// Error filter
 	onlyErr := true
 	call(t, env, "io.kleinia.Usage1.Logs", since, uint32(0), uint32(50),
 		fmt.Sprintf("{\"errors\":%t}", onlyErr)).Store(&rows, &total)
 	if total != 1 || len(rows) != 1 {
 		t.Fatalf("Logs errors: rows=%d total=%d, want 1/1", len(rows), total)
 	}
-	// 搜索
+	// Search
 	call(t, env, "io.kleinia.Usage1.Logs", since, uint32(0), uint32(50),
 		`{"search":"upstream"}`).Store(&rows, &total)
 	if total != 1 {

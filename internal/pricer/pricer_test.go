@@ -22,10 +22,11 @@ func load(t *testing.T, path string) *Pricer {
 
 func almostEq(got, want float64) bool { return got > want-1e-9 && got < want+1e-9 }
 
-// TestCostFourComponents 验证四分量计价公式（IR 语义：cache read 是
-// input 的切出量；cache write 是独立维度）：
+// TestCostFourComponents checks the four-component pricing formula (IR
+// semantics: a cache read is carved out of the input; a cache write is a
+// dimension of its own):
 //
-//	in=0.14 out=0.42 cr=0.014 cw=0.175（USD / 1M tokens）
+//	in=0.14 out=0.42 cr=0.014 cw=0.175 (USD / 1M tokens)
 //	Usage{in=1_200_000, out=800_000, cr=200_000, cw=100_000}
 //	→ (1_200_000−200_000)×0.14 + 200_000×0.014 + 800_000×0.42
 //	  + 100_000×0.175 = 0.14 + 0.0028 + 0.336 + 0.0175 = 0.4963
@@ -46,10 +47,11 @@ func TestCostFourComponents(t *testing.T) {
 	}
 }
 
-// TestCostDisabledComponents：未启用分量的语义。
+// TestCostDisabledComponents covers what a component without a price means.
 func TestCostDisabledComponents(t *testing.T) {
 	p := load(t, "")
-	// 只有 in/out：缓存读并入输入价（保守），缓存写不计费
+	// Only in and out priced: cache reads are billed as input (the
+	// conservative choice) and cache writes cost nothing
 	if err := p.Set("plain", ModelPrice{
 		InputPerMTok: fp(0.1), OutputPerMTok: fp(0.4),
 	}); err != nil {
@@ -59,11 +61,13 @@ func TestCostDisabledComponents(t *testing.T) {
 		InputTokens: 1_000_000, OutputTokens: 500_000,
 		CacheReadTokens: 400_000, CacheWriteTokens: 300_000,
 	})
-	// 1M 全部按输入价 0.1（含 400k 缓存读）+ 0.5M×0.4；缓存写 0
+	// 1M all at the 0.1 input price (including the 400k cache reads)
+	// + 0.5M x 0.4; cache writes 0
 	if c == nil || !almostEq(*c, 0.1+0.2) {
 		t.Fatalf("in/out-only cost = %v, want 0.3", c)
 	}
-	// 单独启用缓存读（切出）：无输入价时输入本体不计费
+	// Only cache reads priced (so they are carved out): without an input
+	// price the input itself costs nothing
 	if err := p.Set("cr-only", ModelPrice{
 		CacheReadPerMTok: fp(0.01),
 	}); err != nil {
@@ -75,14 +79,14 @@ func TestCostDisabledComponents(t *testing.T) {
 	if c == nil || !almostEq(*c, 0.003) {
 		t.Fatalf("cache-read-only cost = %v, want 0.003", c)
 	}
-	// 免费价（0）是合法配置
+	// A zero price is a valid setting
 	if err := p.Set("free", ModelPrice{InputPerMTok: fp(0)}); err != nil {
 		t.Fatalf("free pricing rejected: %v", err)
 	}
 	if c := p.Cost("free", ir.Usage{InputTokens: 5_000_000}); c == nil || *c != 0 {
 		t.Fatalf("free cost = %v, want 0", c)
 	}
-	// 未定价 → nil（绝不猜价）
+	// Unpriced: nil (a price is never guessed)
 	if got := p.Cost("unknown", ir.Usage{}); got != nil {
 		t.Fatalf("unpriced cost = %v, want nil", *got)
 	}
@@ -111,7 +115,7 @@ func TestPricerSetRemovePersist(t *testing.T) {
 	if got := p.Cost("m1", ir.Usage{InputTokens: 1000}); got != nil {
 		t.Fatalf("cost before pricing = %v, want nil", *got)
 	}
-	// 热生效：不重启即影响后续请求
+	// Live: takes effect for the requests that follow, without a restart
 	if err := p.Set("m1", ModelPrice{
 		InputPerMTok: fp(0.5), OutputPerMTok: fp(1.5),
 	}); err != nil {
@@ -121,13 +125,15 @@ func TestPricerSetRemovePersist(t *testing.T) {
 	if c == nil || !almostEq(*c, 2.0) {
 		t.Fatalf("cost after Set = %v, want 2.0", c)
 	}
-	// 落盘并在重载后保留（旧形状：无缓存分量的两键 JSON）
+	// Persisted and kept across a reload (a two-key JSON: no cache
+	// components)
 	p2 := load(t, path)
 	c2 := p2.Cost("m1", ir.Usage{InputTokens: 1_000_000})
 	if c2 == nil || !almostEq(*c2, 0.5) {
 		t.Fatalf("cost after reload = %v, want 0.5", c2)
 	}
-	// 文件形状：{"models": {alias: {启用的分量…}}}，未启用分量不出现
+	// File shape: {"models": {alias: {the enabled components...}}}; a
+	// component without a price is absent
 	raw, _ := os.ReadFile(path)
 	var shape map[string]any
 	if err := json.Unmarshal(raw, &shape); err != nil {
@@ -142,7 +148,7 @@ func TestPricerSetRemovePersist(t *testing.T) {
 			t.Fatalf("disabled component %q persisted: %s", absent, raw)
 		}
 	}
-	// 四分量落盘往返
+	// Further components round-trip through the file
 	if err := p2.Set("m2", ModelPrice{
 		InputPerMTok: fp(1), CacheWritePerMTok: fp(2),
 	}); err != nil {
@@ -155,7 +161,7 @@ func TestPricerSetRemovePersist(t *testing.T) {
 	if c3 == nil || !almostEq(*c3, 2.0+2.0) {
 		t.Fatalf("m2 cost after reload = %v, want 4.0", c3)
 	}
-	// Remove：成本回到未知并从文件消失
+	// Remove: the cost is unknown again and the entry leaves the file
 	if err := p3.Remove("m1"); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}

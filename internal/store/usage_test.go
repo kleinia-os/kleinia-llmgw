@@ -308,8 +308,9 @@ func TestUsagePageFilterPaging(t *testing.T) {
 	now := time.Now().UTC()
 	base := now.Add(-10 * time.Minute)
 
-	// 10 行：opencode×4(model-a)、cline×3(model-b)、agentfs×3(aid 计费行)，
-	// 其中 model-b 的第 2 行是错误行（429 + error_kind）。
+	// 10 rows: opencode x 4 (model-a), cline x 3 (model-b), agentfs x 3 (rows
+	// billed to an AID); the second model-b row is an error (429 +
+	// error_kind).
 	ins := func(i int, key, model, source, aid string, status int, ekind string) {
 		t.Helper()
 		ts := base.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano)
@@ -333,7 +334,7 @@ func TestUsagePageFilterPaging(t *testing.T) {
 	noErr := false
 	yesErr := true
 
-	// 全量：10 行、按 id DESC（新→旧）
+	// Everything: 10 rows, by id descending (newest first)
 	rows, total, err := s.UsagePage(UsageFilter{Since: since}, 0, 50)
 	if err != nil {
 		t.Fatalf("UsagePage: %v", err)
@@ -345,12 +346,12 @@ func TestUsagePageFilterPaging(t *testing.T) {
 		t.Fatalf("newest first broken: %s", rows[0].ReqID)
 	}
 
-	// ident 精确过滤
+	// Exact ident filter
 	_, total, err = s.UsagePage(UsageFilter{Since: since, Ident: "opencode"}, 0, 50)
 	if err != nil || total != 4 {
 		t.Fatalf("ident filter: total=%d err=%v, want 4", total, err)
 	}
-	// 错误行（status>=400 或 error_kind 非空）
+	// Error rows (status >= 400 or a non-empty error_kind)
 	_, total, _ = s.UsagePage(UsageFilter{Since: since, HasError: &yesErr}, 0, 50)
 	if total != 1 {
 		t.Fatalf("error filter total=%d, want 1", total)
@@ -359,7 +360,7 @@ func TestUsagePageFilterPaging(t *testing.T) {
 	if total != 9 {
 		t.Fatalf("ok filter total=%d, want 9", total)
 	}
-	// 跨列搜索：req id / error kind
+	// Search across columns: req id / error kind
 	_, total, _ = s.UsagePage(UsageFilter{Since: since, Search: "rate_limited"}, 0, 50)
 	if total != 1 {
 		t.Fatalf("search error_kind total=%d, want 1", total)
@@ -368,7 +369,7 @@ func TestUsagePageFilterPaging(t *testing.T) {
 	if total != 1 {
 		t.Fatalf("search req id total=%d, want 1", total)
 	}
-	// 分页：page size 4 → 第 2 页 4 行，第 3 页 2 行
+	// Paging: page size 4 gives 4 rows on page 2 and 2 on page 3
 	rows, total, _ = s.UsagePage(UsageFilter{Since: since}, 4, 4)
 	if total != 10 || len(rows) != 4 || rows[0].ReqID != "req-5" {
 		t.Fatalf("page2: total=%d rows=%d first=%s", total, len(rows), rows[0].ReqID)
@@ -377,7 +378,7 @@ func TestUsagePageFilterPaging(t *testing.T) {
 	if len(rows) != 2 {
 		t.Fatalf("page3 rows=%d, want 2", len(rows))
 	}
-	// 窗口外不计：since 取 base+5s → 5 行
+	// Outside the window nothing counts: since = base + 5s gives 5 rows
 	_, total, _ = s.UsagePage(UsageFilter{
 		Since: base.Add(5 * time.Second).Format(time.RFC3339)}, 0, 50)
 	if total != 5 {

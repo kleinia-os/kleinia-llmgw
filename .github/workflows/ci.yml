@@ -70,8 +70,9 @@ jobs:
         run: xvfb-run -a just test
       - name: Go unit tests with the race detector
         run: go test -race ./...
-      # 注意：这里不 `just package`——Ubuntu(glibc 2.39) 编的 RPM 不作分发物，
-      # 正式 RPM 一律出自 image job 的 Fedora 44 容器构建（见下方导出步骤）。
+      # No `just package` here: an RPM built on Ubuntu (glibc 2.39) is not a
+      # distributable. The RPM that ships is built in the image job's Fedora
+      # 44 container and exported there.
 
   image:
     # RPM-in-OCI artifact image, built fully inside dist/Containerfile

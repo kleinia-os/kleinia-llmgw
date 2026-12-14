@@ -162,10 +162,11 @@ func (it *encItem) content() []any {
 // response.created / response.in_progress pair is written on the first Emit
 // (or Close), so a failed-before-output upstream costs nothing.
 //
-// The encoder normalizes IR events into the canonical event order — in
-// particular a reasoning block is fully closed (text.done + part.done +
-// output_item.done) before the next item opens. The sampled upstream interleaves
-// these (see testdata/resp_stream.txt); we never forward that interleave.
+// The encoder normalizes IR events into the canonical event order: a
+// reasoning block is fully closed (text.done + part.done + output_item.done)
+// before the next item opens. An upstream may send those closing events only
+// after the next item has already opened; that interleaving is never
+// forwarded to the client.
 //
 // An EvError ends the stream with a single response.failed event; neither
 // Emit nor Close writes anything after it.
