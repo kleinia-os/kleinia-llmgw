@@ -1,22 +1,42 @@
 [Unit]
 Description=Kleinia model gateway (llmgw)
+Documentation=https://kleinia.io
+# The listen socket is owned by kleinia-llmgw.socket and handed to the daemon
+# as a file descriptor; the daemon never binds the port itself here.
 Requires=kleinia-llmgw.socket
-After=network-online.target
+After=network-online.target dbus.service
 Wants=network-online.target
 
 [Service]
-# TODO(G1): switch to Type=notify once llmgwd gains sd_notify support.
-Type=simple
-ExecStart=/usr/bin/llmgwd --addr 127.0.0.1:8484 --db /var/lib/kleinia/llmgw/state.db --prices /usr/lib/kleinia/llmgw/prices.json
+# The daemon reports ready once it owns the socket and the D-Bus name.
+Type=notify
+BusName=io.kleinia.ModelGateway
+ExecStart=/usr/bin/llmgwd \
+    --db /var/lib/kleinia/llmgw/state.db \
+    --prices /var/lib/kleinia/llmgw/prices.json \
+    --prices-seed /usr/lib/kleinia/llmgw/prices.json \
+    --internal-token-file /run/kleinia/llmgw/internal.token \
+    --dbus=system
 Restart=on-failure
 RestartSec=2
 
-# security baseline (agent-control P0 discipline)
+# security baseline
+# StateDirectory creates /var/lib/kleinia/llmgw (database, editable price
+# table). RuntimeDirectory creates /run/kleinia/llmgw for the shared secret
+# the kernel agent carrier reads as root; it lives on tmpfs and is recreated
+# on every start, which the carrier handles by reading the file again when
+# the gateway rejects its token.
+#
+# llmgw is a fixed system user declared in sysusers.d: the system-bus
+# policy that lets the service own io.kleinia.ModelGateway names the user,
+# and the bus resolves that name when it loads its policy — before any
+# service starts.
 User=llmgw
-DynamicUser=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/kleinia/llmgw
+StateDirectory=kleinia/llmgw
+RuntimeDirectory=kleinia/llmgw
+RuntimeDirectoryMode=0750
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

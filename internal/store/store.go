@@ -10,9 +10,10 @@
 //
 // The modernc.org/sqlite driver is pure Go, so the gateway binary carries
 // no cgo dependency. File databases open with WAL journaling, a 5s busy
-// timeout and foreign keys enforced; ":memory:" databases (tests) are pinned
-// to a single connection because an in-memory SQLite database is private to
-// the connection that created it.
+// timeout and foreign keys enforced. Every store is pinned to a single
+// connection: an in-memory SQLite database is private to the connection that
+// created it, and PRAGMA data_version (see DataVersion) is only comparable
+// across reads taken on one and the same connection.
 package store
 
 import (
@@ -26,7 +27,12 @@ import (
 
 // Store wraps the gateway's SQLite database. All methods are safe for
 // concurrent use.
-type Store struct{ db *sql.DB }
+type Store struct {
+	db *sql.DB
+	// now supplies the wall clock for window computations; tests replace it
+	// to pin "today".
+	now func() time.Time
+}
 
 // Open opens (creating if needed) the database at path and migrates it to
 // the current schema version. path ":memory:" gives a private in-memory
@@ -42,10 +48,8 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
 	}
-	if path == ":memory:" {
-		db.SetMaxOpenConns(1)
-	}
-	s := &Store{db: db}
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db, now: time.Now}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -55,6 +59,19 @@ func Open(path string) (*Store, error) {
 
 // Close closes the underlying database handle.
 func (s *Store) Close() error { return s.db.Close() }
+
+// DataVersion returns SQLite's data-version counter. It changes whenever
+// another connection commits a change to the database (llmgwctl writes, the
+// D-Bus management plane) and stays constant across reads on this
+// connection's own connection, so the server compares successive values to
+// notice external edits immediately instead of polling on a timer.
+func (s *Store) DataVersion() (int64, error) {
+	var v int64
+	if err := s.db.QueryRow(`PRAGMA data_version`).Scan(&v); err != nil {
+		return 0, fmt.Errorf("store: data version: %w", err)
+	}
+	return v, nil
+}
 
 // migrations[v-1] holds the statements that bring a database from version
 // v-1 to v. Each migration runs in one transaction.
@@ -118,8 +135,8 @@ var migrations = [][]string{
 		`CREATE INDEX idx_usage_ts ON usage(ts)`,
 		`CREATE INDEX idx_usage_key_id_ts ON usage(key_id, ts)`,
 	},
-	// v2: agent identity (G1) — AID-bound keys, key suspension, usage
-	// attribution and request ids.
+	// v2: agent identity — AID-bound keys, key suspension, usage attribution
+	// and request ids.
 	{
 		`ALTER TABLE keys ADD COLUMN aid TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE keys ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0`,
@@ -127,6 +144,11 @@ var migrations = [][]string{
 		`ALTER TABLE usage ADD COLUMN aid TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE usage ADD COLUMN req_id TEXT NOT NULL DEFAULT ''`,
 		`CREATE INDEX idx_usage_aid_ts ON usage(aid, ts)`,
+	},
+	// v3: estimated marks usage rows whose token counts are a local estimate
+	// rather than numbers reported by the upstream.
+	{
+		`ALTER TABLE usage ADD COLUMN estimated INTEGER NOT NULL DEFAULT 0`,
 	},
 }
 
@@ -171,3 +193,10 @@ func (s *Store) migrate() error {
 
 // nowRFC3339 is the canonical timestamp format for stored TEXT columns.
 func nowRFC3339() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+
+// LocalDayStart returns the start of the current day in the system time
+// zone: the daily quota window is the user's calendar day, not a UTC one.
+func (s *Store) LocalDayStart() time.Time {
+	n := s.now()
+	return time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, n.Location())
+}

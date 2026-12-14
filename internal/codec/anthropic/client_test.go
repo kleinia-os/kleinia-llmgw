@@ -33,8 +33,8 @@ func TestParseClientRequest(t *testing.T) {
 				if p := req.Messages[0].Content; len(p) != 1 || p[0].Type != ir.PartText || p[0].Text != "hi" {
 					t.Fatalf("content = %+v", p)
 				}
-				if len(req.Raw) != 0 {
-					t.Fatalf("raw = %+v", req.Raw)
+				if len(req.Unsupported) != 0 {
+					t.Fatalf("unsupported = %+v", req.Unsupported)
 				}
 			},
 		},
@@ -152,7 +152,7 @@ func TestParseClientRequest(t *testing.T) {
 			},
 		},
 		{
-			name: "tools, sampling, stop sequences, stream, raw passthrough",
+			name: "tools, sampling, stop sequences, stream; unknown hint fields ignored",
 			body: `{"model":"m","max_tokens":7,"temperature":0.5,"top_p":0.9,"top_k":40,` +
 				`"stop_sequences":["\n\nUser:"],"stream":true,` +
 				`"tools":[{"name":"get_weather","description":"weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}],` +
@@ -179,17 +179,10 @@ func TestParseClientRequest(t *testing.T) {
 				if err := json.Unmarshal(req.Tools[0].ParametersJSON, &schema); err != nil || schema.Type != "object" {
 					t.Fatalf("input_schema = %s (%v)", req.Tools[0].ParametersJSON, err)
 				}
-				var thinking struct {
-					Type string `json:"type"`
-				}
-				if raw, ok := req.Raw["thinking"]; !ok || json.Unmarshal(raw, &thinking) != nil || thinking.Type != "enabled" {
-					t.Fatalf("raw thinking = %s", req.Raw["thinking"])
-				}
-				if _, ok := req.Raw["metadata"]; !ok {
-					t.Fatalf("raw metadata missing: %+v", req.Raw)
-				}
-				if len(req.Raw) != 2 {
-					t.Fatalf("raw = %+v", req.Raw)
+				// thinking and metadata have no IR spelling; a translated
+				// request drops them as hints, not as unsupported features.
+				if len(req.Unsupported) != 0 {
+					t.Fatalf("unsupported = %+v", req.Unsupported)
 				}
 			},
 		},
@@ -212,9 +205,81 @@ func TestParseClientRequest(t *testing.T) {
 			},
 		},
 		{
+			name: "document block is unsupported, not dropped silently",
+			body: `{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"x"}},{"type":"text","text":"hi"}]}]}`,
+			verify: func(t *testing.T, req ir.Request) {
+				if len(req.Unsupported) != 1 || req.Unsupported[0] != "content[type=document]" || len(req.Messages[0].Content) != 1 {
+					t.Fatalf("unsupported = %+v, messages = %+v", req.Unsupported, req.Messages)
+				}
+			},
+		},
+		{
+			name: "redacted thinking and server tool results are unsupported",
+			body: `{"messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"e"},{"type":"web_search_tool_result","tool_use_id":"s1","content":[]},{"type":"text","text":"a"}]}]}`,
+			verify: func(t *testing.T, req ir.Request) {
+				if strings.Join(req.Unsupported, ",") != "content[type=redacted_thinking],content[type=web_search_tool_result]" {
+					t.Fatalf("unsupported = %+v", req.Unsupported)
+				}
+			},
+		},
+		{
+			name: "image inside a tool_result is unsupported and listed once",
+			body: `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"r"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}}]}]}]}`,
+			verify: func(t *testing.T, req ir.Request) {
+				if strings.Join(req.Unsupported, ",") != "tool_result content[type=image]" || req.Messages[0].Content[0].ToolOutput != "r" {
+					t.Fatalf("unsupported = %+v, tool = %+v", req.Unsupported, req.Messages[0].Content[0])
+				}
+			},
+		},
+		{
+			name: "server tools are unsupported; custom and untyped tools are kept",
+			body: `{"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5},{"type":"custom","name":"local"},{"name":"plain"}],"messages":[{"role":"user","content":"x"}]}`,
+			verify: func(t *testing.T, req ir.Request) {
+				if strings.Join(req.Unsupported, ",") != "tools[type=web_search_20250305]" {
+					t.Fatalf("unsupported = %+v", req.Unsupported)
+				}
+				if len(req.Tools) != 2 || req.Tools[0].Name != "local" || req.Tools[1].Name != "plain" {
+					t.Fatalf("tools = %+v", req.Tools)
+				}
+			},
+		},
+		{
+			name: "mcp_servers and context_management are unsupported",
+			body: `{"mcp_servers":[{"type":"url","url":"https://mcp"}],"context_management":{"edits":[]},"messages":[{"role":"user","content":"x"}]}`,
+			verify: func(t *testing.T, req ir.Request) {
+				if strings.Join(req.Unsupported, ",") != "mcp_servers,context_management" {
+					t.Fatalf("unsupported = %+v", req.Unsupported)
+				}
+			},
+		},
+		{
+			name: "tool_choice none",
+			body: `{"tool_choice":{"type":"none"},"tools":[{"name":"f","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"x"}]}`,
+			verify: func(t *testing.T, req ir.Request) {
+				if req.ToolChoice == nil || req.ToolChoice.Type != ir.ToolChoiceNone || len(req.Tools) != 1 {
+					t.Fatalf("tool_choice = %+v", req.ToolChoice)
+				}
+			},
+		},
+		{
+			name:    "message content of the wrong shape is an error naming the index",
+			body:    `{"messages":[{"role":"user","content":42}]}`,
+			wantErr: "messages[0].content must be a string or an array of blocks",
+		},
+		{
+			name:    "temperature of the wrong type names the field, not a Go type",
+			body:    `{"temperature":"hot","messages":[{"role":"user","content":"x"}]}`,
+			wantErr: "field temperature has the wrong type",
+		},
+		{
+			name:    "body that is not an object",
+			body:    `null`,
+			wantErr: "must be a JSON object",
+		},
+		{
 			name:    "malformed json",
 			body:    `{"messages":[`,
-			wantErr: "not a JSON object",
+			wantErr: "must be a JSON object",
 		},
 		{
 			name:    "messages missing",
@@ -358,6 +423,31 @@ func TestWriteClientResponseFinishAndBadArgs(t *testing.T) {
 	}
 }
 
+func TestWriteClientResponseRefusal(t *testing.T) {
+	// A refusal has no block type of its own: its text is delivered as a
+	// text block and the stop reason says refusal.
+	res := ir.Response{Model: "m", Content: []ir.Part{{Type: ir.PartRefusal, Text: "I cannot help with that"}},
+		FinishReason: ir.FinishContentFilter}
+	rec := httptest.NewRecorder()
+	if err := WriteClientResponse(rec, res); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		StopReason string `json:"stop_reason"`
+		Content    []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.StopReason != "refusal" || len(got.Content) != 1 || got.Content[0].Type != "text" ||
+		got.Content[0].Text != "I cannot help with that" {
+		t.Fatalf("refusal response = %+v", got)
+	}
+}
+
 func TestWriteClientError(t *testing.T) {
 	tests := []struct {
 		status      int
@@ -375,6 +465,16 @@ func TestWriteClientError(t *testing.T) {
 		{http.StatusBadGateway, ir.ErrUpstream, "all candidates failed", 502, "api_error", ""},
 		{http.StatusBadRequest, "invalid_request", "bad json", 400, "invalid_request_error", ""},
 		{http.StatusForbidden, "model_not_allowed", "key may not use model", 403, "permission_error", ""},
+		{http.StatusRequestTimeout, ir.ErrUpstream, "timed out", 408, "timeout_error", ""},
+		{http.StatusRequestEntityTooLarge, "request_too_large", "too big", 413, "request_too_large", ""},
+		// An upstream credential failure reaches the client as 502: for the
+		// client that is a server-side problem, not its own key.
+		{http.StatusBadGateway, ir.ErrInvalidKey, "upstream rejected the gateway's credentials: x", 502, "api_error", ""},
+		{http.StatusServiceUnavailable, ir.ErrUpstream, "overloaded", 503, "overloaded_error", ""},
+		{529, ir.ErrUpstream, "overloaded", 529, "overloaded_error", ""},
+		{http.StatusInternalServerError, ir.ErrUpstream, "boom", 500, "api_error", ""},
+		{http.StatusGatewayTimeout, ir.ErrUpstream, "late", 504, "api_error", ""},
+		{http.StatusNotImplemented, ir.ErrUpstream, "odd", 501, "api_error", ""},
 	}
 	for _, tt := range tests {
 		rec := httptest.NewRecorder()
@@ -403,5 +503,19 @@ func TestWriteClientError(t *testing.T) {
 		if tt.msgContains == "" && got.Error.Message != tt.msg {
 			t.Fatalf("%s: message = %q, want %q", tt.kind, got.Error.Message, tt.msg)
 		}
+	}
+}
+
+func TestWriteClientStreamError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	if err := WriteClientStreamError(rec, 529, ir.ErrUpstream, "overloaded"); err != nil {
+		t.Fatal(err)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("content-type = %q", ct)
+	}
+	want := "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}\n\n"
+	if got := rec.Body.String(); got != want {
+		t.Fatalf("stream error = %q, want %q", got, want)
 	}
 }

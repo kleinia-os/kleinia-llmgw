@@ -37,6 +37,7 @@ func (g *Gateway) serveBus(ctx context.Context) error {
 		return fmt.Errorf("dbusapi: bus name %s already taken", BusName)
 	}
 	g.setBusConn(conn)
+	g.transportUp()
 	log.Printf("dbusapi: %s bus name %s acquired (object %s)", g.opts.Mode, BusName, Path)
 	<-ctx.Done()
 	g.setBusConn(nil)
@@ -131,13 +132,23 @@ type polkitSubject struct {
 	Details map[string]dbus.Variant
 }
 
+// polkitResult is CheckAuthorization's reply "(bba{ss})". Authorized says
+// whether the subject may act now; Challenge says it could after
+// authenticating, which polkit only attempts when the check allowed user
+// interaction and an authentication agent answered.
+type polkitResult struct {
+	Authorized bool
+	Challenge  bool
+	Details    map[string]string
+}
+
 // authorize polkit-gates one mutating call. Behavior:
 //
 //   - Polkit disabled (p2p/session default, or --polkit=off): allow.
 //   - Polkit enabled (system mode, default on) but no bus connection or no
 //     sender (a p2p peer): allow — the socket permissions are the gate.
 //   - Otherwise resolve the caller's pid via org.freedesktop.DBus and ask
-//     polkit (AllowUserInteraction). Anything but an explicit "yes" is
+//     polkit (AllowUserInteraction). Anything but an authorized answer is
 //     denied with io.kleinia.ModelGateway.NotAuthorized.
 func (g *Gateway) authorize(sender, action string) *dbus.Error {
 	if !g.polkitOn {
@@ -165,7 +176,15 @@ func (g *Gateway) authorize(sender, action string) *dbus.Error {
 	if call.Err != nil {
 		return notAuthorized("polkit check for %s failed: %v", action, call.Err)
 	}
-	if ok, _ := call.Body[0].(bool); !ok {
+	var result polkitResult
+	if err := call.Store(&result); err != nil {
+		return notAuthorized("polkit answer for %s cannot be read: %v", action, err)
+	}
+	if !result.Authorized {
+		if result.Challenge {
+			return notAuthorized("action %s for pid %d needs the administrator's password and no authentication agent answered",
+				action, pid)
+		}
 		return notAuthorized("polkit denied action %s for pid %d", action, pid)
 	}
 	return nil

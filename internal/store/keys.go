@@ -97,14 +97,16 @@ func (s *Store) FindKey(key string) (Key, error) {
 	return k, nil
 }
 
-// FindKeyByAID resolves the key bound to a kernel agent identity. Agentfs
-// calls arrive with a kernel-attested AID instead of a secret; if agentd
-// minted a bound key it carries that agent's limits, otherwise the caller
-// falls back to daemon defaults.
+// FindKeyByAID resolves the key bound to a kernel agent identity, whatever
+// its state. Agentfs calls arrive with a kernel-attested AID instead of a
+// secret; the caller tells a bound key that is suspended or revoked
+// (Enabled/Suspended on the returned row) from an identity that has no key
+// at all (an error wrapping sql.ErrNoRows), because only the latter may
+// fall back to daemon defaults.
 func (s *Store) FindKeyByAID(aid string) (Key, error) {
 	row := s.db.QueryRow(`
 		SELECT `+keyCols+` FROM keys
-		WHERE aid = ? AND enabled = 1 AND suspended = 0`, aid)
+		WHERE aid = ?`, aid)
 	k, err := scanKey(row)
 	if err != nil {
 		return Key{}, fmt.Errorf("store: find key by aid: %w", err)
@@ -140,8 +142,8 @@ func (s *Store) UpdateKey(name string, models *string, rpm, tpm, daily *int64, a
 		args = append(args, m)
 	}
 	for _, lim := range []struct {
-		col  string
-		val  *int64
+		col string
+		val *int64
 	}{{"rpm", rpm}, {"tpm", tpm}, {"daily_tokens", daily}} {
 		if lim.val == nil {
 			continue
@@ -158,7 +160,11 @@ func (s *Store) UpdateKey(name string, models *string, rpm, tpm, daily *int64, a
 		args = append(args, strings.TrimSpace(*aid))
 	}
 	if len(sets) == 0 {
-		return nil // nothing to change; still verify existence below
+		var exists int
+		if err := s.db.QueryRow(`SELECT 1 FROM keys WHERE name = ?`, name).Scan(&exists); err != nil {
+			return fmt.Errorf("store: update key %q: %w", name, err)
+		}
+		return nil
 	}
 	args = append(args, name)
 	res, err := s.db.Exec(`UPDATE keys SET `+strings.Join(sets, ", ")+
@@ -203,14 +209,15 @@ func (s *Store) RevokeKey(name string) error {
 func scanKey(rows interface{ Scan(dest ...any) error }) (Key, error) {
 	var k Key
 	var rpm, tpm, daily sql.NullInt64
-	var revoked sql.NullString
+	var created, revoked sql.NullString
 	if err := rows.Scan(&k.ID, &k.Name, &k.Key, &k.Enabled, &k.Suspended, &k.Models,
-		&rpm, &tpm, &daily, &k.AID, &k.CreatedAt, &revoked); err != nil {
+		&rpm, &tpm, &daily, &k.AID, &created, &revoked); err != nil {
 		return Key{}, fmt.Errorf("store: scan key: %w", err)
 	}
 	k.RPM = nullInt64Ptr(rpm)
 	k.TPM = nullInt64Ptr(tpm)
 	k.DailyTokens = nullInt64Ptr(daily)
+	k.CreatedAt = created.String
 	k.RevokedAt = revoked.String
 	return k, nil
 }

@@ -52,12 +52,12 @@ type evSummaryDone struct {
 }
 
 type evContentPart struct {
-	ItemID         string         `json:"item_id"`
-	OutputIndex    int            `json:"output_index"`
-	ContentIndex   int            `json:"content_index"`
-	Part           outputTextPart `json:"part"`
-	Type           string         `json:"type"`
-	SequenceNumber int            `json:"sequence_number"`
+	ItemID         string `json:"item_id"`
+	OutputIndex    int    `json:"output_index"`
+	ContentIndex   int    `json:"content_index"`
+	Part           any    `json:"part"` // outputTextPart or refusalPart
+	Type           string `json:"type"`
+	SequenceNumber int    `json:"sequence_number"`
 }
 
 type evTextDelta struct {
@@ -80,6 +80,24 @@ type evTextDone struct {
 	SequenceNumber int    `json:"sequence_number"`
 }
 
+type evRefusalDelta struct {
+	ItemID         string `json:"item_id"`
+	OutputIndex    int    `json:"output_index"`
+	ContentIndex   int    `json:"content_index"`
+	Delta          string `json:"delta"`
+	Type           string `json:"type"`
+	SequenceNumber int    `json:"sequence_number"`
+}
+
+type evRefusalDone struct {
+	ItemID         string `json:"item_id"`
+	OutputIndex    int    `json:"output_index"`
+	ContentIndex   int    `json:"content_index"`
+	Refusal        string `json:"refusal"`
+	Type           string `json:"type"`
+	SequenceNumber int    `json:"sequence_number"`
+}
+
 type evArgsDelta struct {
 	ItemID         string `json:"item_id"`
 	OutputIndex    int    `json:"output_index"`
@@ -98,14 +116,46 @@ type evArgsDone struct {
 
 // encItem is one output item accumulated across the stream.
 type encItem struct {
-	kind   string // "reasoning" | "message" | "function_call"
-	idx    int    // output_index within the stream
-	id     string // rs_ / msg_ / fc_ id
-	callID string // function_call call_id
-	name   string
-	text   strings.Builder
-	args   strings.Builder
+	kind   string          // "reasoning" | "message" | "function_call"
+	idx    int             // output_index within the stream
+	id     string          // rs_ / msg_ / fc_ id
+	callID string          // function_call call_id
+	name   string          // function_call name
+	text   strings.Builder // reasoning summary text
+	parts  []*encPart      // message content parts, in output order
+	args   strings.Builder // function_call arguments
 	closed bool
+}
+
+// encPart is one content part of a message item: an output_text part
+// (response.output_text.delta) or a refusal part (response.refusal.delta).
+type encPart struct {
+	kind   string // "output_text" | "refusal"
+	idx    int    // content_index within the item
+	text   strings.Builder
+	closed bool
+}
+
+// currentPart returns the part still receiving deltas, nil once every part
+// of the item is closed.
+func (it *encItem) currentPart() *encPart {
+	if n := len(it.parts); n > 0 && !it.parts[n-1].closed {
+		return it.parts[n-1]
+	}
+	return nil
+}
+
+// content renders the item's parts the way completed message items carry them.
+func (it *encItem) content() []any {
+	out := make([]any, 0, len(it.parts))
+	for _, p := range it.parts {
+		if p.kind == "refusal" {
+			out = append(out, refusalContent(p.text.String()))
+		} else {
+			out = append(out, textPart(p.text.String()))
+		}
+	}
+	return out
 }
 
 // ClientStreamEncoder writes Responses SSE. The stream opens lazily: the
@@ -116,6 +166,9 @@ type encItem struct {
 // particular a reasoning block is fully closed (text.done + part.done +
 // output_item.done) before the next item opens. The sampled upstream interleaves
 // these (see testdata/resp_stream.txt); we never forward that interleave.
+//
+// An EvError ends the stream with a single response.failed event; neither
+// Emit nor Close writes anything after it.
 type ClientStreamEncoder struct {
 	w     http.ResponseWriter
 	flush http.Flusher
@@ -135,15 +188,39 @@ type ClientStreamEncoder struct {
 
 // NewClientStreamEncoder sets the SSE headers and returns a lazy encoder.
 func NewClientStreamEncoder(w http.ResponseWriter) *ClientStreamEncoder {
-	h := w.Header()
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache")
-	h.Set("X-Accel-Buffering", "no")
+	setSSEHeaders(w.Header())
 	e := &ClientStreamEncoder{w: w}
 	if f, ok := w.(http.Flusher); ok {
 		e.flush = f
 	}
 	return e
+}
+
+// setSSEHeaders announces a text/event-stream body on w's headers.
+func setSSEHeaders(h http.Header) {
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Accel-Buffering", "no")
+}
+
+// WriteClientStreamError terminates a streaming request with a single
+// response.failed event whose response carries the error object, and writes
+// nothing after it. The HTTP response is the SSE stream itself (200), so the
+// failure travels in-band; status only selects the vocabulary, exactly as for
+// WriteClientError: code carries kind (model_not_found for a 404) and is null
+// when neither applies. The event is numbered 0, the sequence_number of a
+// stream's first event: the function has no view of events a caller may have
+// written before, so it cannot continue another numbering.
+func WriteClientStreamError(w http.ResponseWriter, status int, kind, msg string) error {
+	setSSEHeaders(w.Header())
+	env := newResponseEnvelope(randID("resp"), "", "failed")
+	env.Error = &responseError{Message: msg}
+	if code := errorCodeForStatus(status, kind); code != "" {
+		env.Error.Code = code
+	}
+	return writeSSEEvent(w, "response.failed", evResponse{
+		Response: env, Type: "response.failed", SequenceNumber: 0,
+	})
 }
 
 // Emit forwards one IR event. EvStart records the serving model; EvUsage /
@@ -165,7 +242,9 @@ func (e *ClientStreamEncoder) Emit(ev ir.StreamEvent) error {
 	case ir.EvThinkingDelta:
 		return e.thinkingDelta(ev.Text)
 	case ir.EvTextDelta:
-		return e.textDelta(ev.Text)
+		return e.contentDelta("output_text", ev.Text)
+	case ir.EvRefusalDelta:
+		return e.contentDelta("refusal", ev.Text)
 	case ir.EvToolStart:
 		return e.toolStart(ev.ToolID, ev.ToolName)
 	case ir.EvToolDelta:
@@ -205,22 +284,20 @@ func (e *ClientStreamEncoder) Close(finish ir.Finish) error {
 	if f == "" {
 		f = finish
 	}
+	var env *responseEnvelope
+	var name string
 	switch f {
 	case ir.FinishLength:
-		env := e.finalEnv("incomplete")
+		env, name = e.finalEnv("incomplete"), "response.incomplete"
 		env.IncompleteDetails = &incompleteDetails{Reason: "max_output_tokens"}
-		env.Usage = usageOf(e.usage)
-		return e.writeEvent("response.incomplete", evResponse{Response: env, Type: "response.incomplete", SequenceNumber: e.seq})
 	case ir.FinishContentFilter:
-		env := e.finalEnv("incomplete")
+		env, name = e.finalEnv("incomplete"), "response.incomplete"
 		env.IncompleteDetails = &incompleteDetails{Reason: "content_filter"}
-		env.Usage = usageOf(e.usage)
-		return e.writeEvent("response.incomplete", evResponse{Response: env, Type: "response.incomplete", SequenceNumber: e.seq})
 	default:
-		env := e.finalEnv("completed")
-		env.Usage = usageOf(e.usage)
-		return e.writeEvent("response.completed", evResponse{Response: env, Type: "response.completed", SequenceNumber: e.seq})
+		env, name = e.finalEnv("completed"), "response.completed"
 	}
+	env.Usage = usageOf(e.usage)
+	return e.writeEvent(name, evResponse{Response: env, Type: name, SequenceNumber: e.seq})
 }
 
 func (e *ClientStreamEncoder) ensureOpen() error {
@@ -236,16 +313,28 @@ func (e *ClientStreamEncoder) ensureOpen() error {
 }
 
 func (e *ClientStreamEncoder) writeEvent(name string, payload any) error {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("responses: marshal %s: %w", name, err)
-	}
-	if _, err := fmt.Fprintf(e.w, "event: %s\ndata: %s\n\n", name, data); err != nil {
-		return fmt.Errorf("responses: write %s: %w", name, err)
+	if err := writeSSEEvent(e.w, name, payload); err != nil {
+		return err
 	}
 	e.seq++
 	if e.flush != nil {
 		e.flush.Flush()
+	}
+	return nil
+}
+
+// writeSSEEvent writes one named SSE event — the event: line, the data: line
+// and the terminating blank line — and flushes it.
+func writeSSEEvent(w http.ResponseWriter, name string, payload any) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("responses: marshal %s: %w", name, err)
+	}
+	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data); err != nil {
+		return fmt.Errorf("responses: write %s: %w", name, err)
+	}
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
 	}
 	return nil
 }
@@ -296,7 +385,12 @@ func (e *ClientStreamEncoder) thinkingDelta(text string) error {
 	})
 }
 
-func (e *ClientStreamEncoder) textDelta(text string) error {
+// contentDelta appends text to the open message item's current part, opening
+// the message item (after closing any reasoning item) and a part of the
+// requested kind — "output_text" or "refusal" — first when there is none. A
+// switch of kind closes the current part and starts another one inside the
+// same message item.
+func (e *ClientStreamEncoder) contentDelta(kind, text string) error {
 	if e.curMsg == nil {
 		if err := e.closeThinking(); err != nil {
 			return err
@@ -305,22 +399,79 @@ func (e *ClientStreamEncoder) textDelta(text string) error {
 		e.curMsg = it
 		if err := e.writeEvent("response.output_item.added", evOutputItem{
 			OutputIndex: it.idx, Type: "response.output_item.added", SequenceNumber: e.seq,
-			Item: &messageItem{ID: it.id, Type: "message", Role: "assistant", Status: "in_progress", Content: []outputTextPart{}},
-		}); err != nil {
-			return err
-		}
-		if err := e.writeEvent("response.content_part.added", evContentPart{
-			ItemID: it.id, OutputIndex: it.idx, ContentIndex: 0, Type: "response.content_part.added",
-			SequenceNumber: e.seq, Part: textPart(""),
+			Item: &messageItem{ID: it.id, Type: "message", Role: "assistant", Status: "in_progress", Content: []any{}},
 		}); err != nil {
 			return err
 		}
 	}
-	e.curMsg.text.WriteString(text)
-	return e.writeEvent("response.output_text.delta", evTextDelta{
-		ItemID: e.curMsg.id, OutputIndex: e.curMsg.idx, ContentIndex: 0,
-		Delta: text, Logprobs: []any{}, Type: "response.output_text.delta", SequenceNumber: e.seq,
+	if cur := e.curMsg.currentPart(); cur != nil && cur.kind != kind {
+		if err := e.closePart(e.curMsg, cur); err != nil {
+			return err
+		}
+	}
+	cur := e.curMsg.currentPart()
+	if cur == nil {
+		if err := e.openPart(e.curMsg, kind); err != nil {
+			return err
+		}
+		cur = e.curMsg.currentPart()
+	}
+	cur.text.WriteString(text)
+	switch kind {
+	case "refusal":
+		return e.writeEvent("response.refusal.delta", evRefusalDelta{
+			ItemID: e.curMsg.id, OutputIndex: e.curMsg.idx, ContentIndex: cur.idx,
+			Delta: text, Type: "response.refusal.delta", SequenceNumber: e.seq,
+		})
+	default:
+		return e.writeEvent("response.output_text.delta", evTextDelta{
+			ItemID: e.curMsg.id, OutputIndex: e.curMsg.idx, ContentIndex: cur.idx,
+			Delta: text, Logprobs: []any{}, Type: "response.output_text.delta", SequenceNumber: e.seq,
+		})
+	}
+}
+
+// openPart appends a new part of the given kind to a message item.
+func (e *ClientStreamEncoder) openPart(it *encItem, kind string) error {
+	p := &encPart{kind: kind, idx: len(it.parts)}
+	it.parts = append(it.parts, p)
+	var part any = textPart("")
+	if kind == "refusal" {
+		part = refusalContent("")
+	}
+	return e.writeEvent("response.content_part.added", evContentPart{
+		ItemID: it.id, OutputIndex: it.idx, ContentIndex: p.idx, Type: "response.content_part.added",
+		SequenceNumber: e.seq, Part: part,
 	})
+}
+
+// closePart writes a part's done events in canonical order: the part-specific
+// done event, then response.content_part.done.
+func (e *ClientStreamEncoder) closePart(it *encItem, p *encPart) error {
+	p.closed = true
+	full := p.text.String()
+	done := evContentPart{
+		ItemID: it.id, OutputIndex: it.idx, ContentIndex: p.idx, Type: "response.content_part.done",
+	}
+	if p.kind == "refusal" {
+		if err := e.writeEvent("response.refusal.done", evRefusalDone{
+			ItemID: it.id, OutputIndex: it.idx, ContentIndex: p.idx,
+			Refusal: full, Type: "response.refusal.done", SequenceNumber: e.seq,
+		}); err != nil {
+			return err
+		}
+		done.Part = refusalContent(full)
+	} else {
+		if err := e.writeEvent("response.output_text.done", evTextDone{
+			ItemID: it.id, OutputIndex: it.idx, ContentIndex: p.idx, Text: full,
+			Logprobs: []any{}, Type: "response.output_text.done", SequenceNumber: e.seq,
+		}); err != nil {
+			return err
+		}
+		done.Part = textPart(full)
+	}
+	done.SequenceNumber = e.seq // numbered after the part-specific done event
+	return e.writeEvent("response.content_part.done", done)
 }
 
 func (e *ClientStreamEncoder) toolStart(id, name string) error {
@@ -409,23 +560,15 @@ func (e *ClientStreamEncoder) closeItem(it *encItem) error {
 		})
 	case "message":
 		e.curMsg = nil
-		full := it.text.String()
-		if err := e.writeEvent("response.output_text.done", evTextDone{
-			ItemID: it.id, OutputIndex: it.idx, ContentIndex: 0, Text: full,
-			Logprobs: []any{}, Type: "response.output_text.done", SequenceNumber: e.seq,
-		}); err != nil {
-			return err
-		}
-		if err := e.writeEvent("response.content_part.done", evContentPart{
-			ItemID: it.id, OutputIndex: it.idx, ContentIndex: 0, Type: "response.content_part.done",
-			SequenceNumber: e.seq, Part: textPart(full),
-		}); err != nil {
-			return err
+		if cur := it.currentPart(); cur != nil {
+			if err := e.closePart(it, cur); err != nil {
+				return err
+			}
 		}
 		return e.writeEvent("response.output_item.done", evOutputItem{
 			OutputIndex: it.idx, Type: "response.output_item.done", SequenceNumber: e.seq,
 			Item: &messageItem{ID: it.id, Type: "message", Role: "assistant", Status: "completed",
-				Content: []outputTextPart{textPart(full)}},
+				Content: it.content()},
 		})
 	default: // "function_call"
 		full := it.args.String()
@@ -471,7 +614,7 @@ func (e *ClientStreamEncoder) finalEnv(status string) *responseEnvelope {
 				Summary: []summaryText{{Type: "summary_text", Text: it.text.String()}}})
 		case "message":
 			env.Output = append(env.Output, &messageItem{ID: it.id, Type: "message",
-				Role: "assistant", Status: "completed", Content: []outputTextPart{textPart(it.text.String())}})
+				Role: "assistant", Status: "completed", Content: it.content()})
 		default:
 			env.Output = append(env.Output, &functionCallItem{ID: it.id, Type: "function_call",
 				CallID: it.callID, Name: it.name, Arguments: it.args.String(), Status: "completed"})
@@ -480,13 +623,14 @@ func (e *ClientStreamEncoder) finalEnv(status string) *responseEnvelope {
 	return &env
 }
 
-// streamFailed terminates the stream with response.failed.
+// streamFailed terminates the stream with response.failed. The error code is
+// the event's IR kind, null when it carries none.
 func (e *ClientStreamEncoder) streamFailed(ev ir.StreamEvent) error {
 	e.failed = true
 	env := e.finalEnv("failed")
-	env.Error = struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}{Code: ev.ErrCode, Message: ev.ErrMsg}
+	env.Error = &responseError{Message: ev.ErrMsg}
+	if ev.ErrCode != "" {
+		env.Error.Code = ev.ErrCode
+	}
 	return e.writeEvent("response.failed", evResponse{Response: env, Type: "response.failed", SequenceNumber: e.seq})
 }

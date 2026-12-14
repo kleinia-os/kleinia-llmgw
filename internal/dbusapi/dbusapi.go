@@ -1,28 +1,32 @@
 // Package dbusapi exposes llmgw's management plane over D-Bus.
 //
 // The daemon owns the well-known bus name io.kleinia.ModelGateway with a
-// single object at /io/kleinia/ModelGateway carrying five interfaces:
+// single object at /io/kleinia/ModelGateway carrying six interfaces:
 //
 //	io.kleinia.Manager1   read-only properties: Version, Backend, HTTPAddr
 //	io.kleinia.Sources1   upstream source CRUD, live test, health signal
 //	io.kleinia.Keys1      gateway key issue / suspend / resume / revoke
+//	io.kleinia.Models1    per-alias price table for cost estimation
 //	io.kleinia.Usage1     read-only usage aggregates and recent rows
 //	io.kleinia.Quota1     QuotaWarning signal
 //
 // Three transports are supported. "--dbus=system" and "--dbus=session"
 // connect to a real bus daemon, request the well-known name and serve
 // through godbus's normal connection machinery (system mode polkit-gates
-// every mutating method). "--dbus-p2p=<path>" serves the same object tree
-// over a plain unix socket with no bus daemon at all — godbus v5 has no
-// server-side SASL responder, so p2p.go implements the D-Bus handshake
-// itself and then decodes/encodes the wire protocol directly. That mode is
-// the test path and the direct-connect path for local GUIs:
+// every method that changes state and TestSource, which spends upstream
+// quota). "--dbus-p2p=<path>" serves the same object tree over a plain unix
+// socket with no bus daemon at all — godbus v5 has no server-side SASL
+// responder, so p2p.go implements the D-Bus handshake itself and then
+// decodes/encodes the wire protocol directly. That mode is the test path
+// and the direct-connect path for local GUIs:
 //
 //	dbus.Connect("unix:path=/run/llmgw/manager.sock")
 //
 // Complex payloads are JSON strings ("s" / "as") so every method keeps a
 // shallow D-Bus signature. Secrets never leave the daemon: ListSources
-// exposes only has_key and ListKeys never includes the secret.
+// exposes only has_key and ListKeys never includes the secret. Methods
+// reject invalid payloads with org.freedesktop.DBus.Error.InvalidArgs whose
+// message names the offending field; it is meant to be shown to the user.
 package dbusapi
 
 import (
@@ -33,12 +37,13 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/godbus/dbus/v5"
 
+	"kleinia.io/llmgw/internal/pricer"
 	"kleinia.io/llmgw/internal/router"
-	"kleinia.io/llmgw/internal/server"
 	"kleinia.io/llmgw/internal/store"
 )
 
@@ -54,7 +59,7 @@ const (
 
 	// Polkit action ids (system bus mode only).
 	ActionGrant  = "io.kleinia.llmgw.grant"  // issue gateway keys
-	ActionManage = "io.kleinia.llmgw.manage" // every other mutation
+	ActionManage = "io.kleinia.llmgw.manage" // every other state change, and TestSource (spends upstream quota)
 
 	ifaceManager = "io.kleinia.Manager1"
 	ifaceSources = "io.kleinia.Sources1"
@@ -63,9 +68,11 @@ const (
 	ifaceUsage   = "io.kleinia.Usage1"
 	ifaceQuota   = "io.kleinia.Quota1"
 
-	ifaceDBus        = "org.freedesktop.DBus"
-	dbusServicePath  = dbus.ObjectPath("/org/freedesktop/DBus")
-	polkitAuthority  = "org.freedesktop.PolicyKit1.Authority"
+	ifaceDBus       = "org.freedesktop.DBus"
+	dbusServicePath = dbus.ObjectPath("/org/freedesktop/DBus")
+	// polkitAuthority is the well-known bus name polkitd owns; the Authority
+	// object below it carries the interface org.freedesktop.PolicyKit1.Authority.
+	polkitAuthority  = "org.freedesktop.PolicyKit1"
 	polkitAuthorPath = dbus.ObjectPath("/org/freedesktop/PolicyKit1/Authority")
 
 	healthPollInterval = 5 * time.Second
@@ -91,7 +98,7 @@ type Options struct {
 	// Pricer backs the Models1 pricing methods; nil disables them
 	// (returns an error) — main passes the same instance the HTTP
 	// server uses, so SetPrice is live for in-flight traffic.
-	Pricer *server.Pricer
+	Pricer *pricer.Pricer
 	// RefreshSources is invoked after every successful mutation so the
 	// running gateway serves the new configuration immediately (main wires
 	// it to server.(*Server).RefreshSources; settable post-construction
@@ -119,6 +126,12 @@ type Gateway struct {
 	conns   map[*p2pConn]struct{}
 	refresh func()
 	names   map[string]bool // p2p names acquired by peers (shim bookkeeping)
+
+	// ready is closed once every configured transport is up; pending counts
+	// the transports that have not come up yet.
+	pending   atomic.Int32
+	readyOnce sync.Once
+	ready     chan struct{}
 }
 
 // New validates the options and builds a Gateway without starting any I/O.
@@ -148,9 +161,25 @@ func New(opts Options) (*Gateway, error) {
 		conns:    make(map[*p2pConn]struct{}),
 		refresh:  opts.RefreshSources,
 		names:    make(map[string]bool),
+		ready:    make(chan struct{}),
 	}
 	g.tree = newDispatchTree()
 	return g, nil
+}
+
+// Ready returns a channel that is closed once every configured transport is
+// serving: the well-known name is owned on the bus and the p2p socket is
+// listening. It never closes when a transport fails to start; Run returns
+// that failure instead, so a caller must wait for both — the daemon reports
+// READY to the service manager only on Ready, and exits on the error.
+func (g *Gateway) Ready() <-chan struct{} { return g.ready }
+
+// transportUp counts down a transport that came up; the last one closes the
+// Ready channel.
+func (g *Gateway) transportUp() {
+	if g.pending.Add(-1) <= 0 {
+		g.readyOnce.Do(func() { close(g.ready) })
+	}
 }
 
 // Run builds a Gateway from opts and serves until ctx is cancelled. Startup
@@ -201,6 +230,18 @@ func (g *Gateway) Run(ctx context.Context) error {
 				}
 			}
 		}()
+	}
+	var transports int32
+	if g.opts.P2PPath != "" {
+		transports++
+	}
+	if g.opts.Mode == "system" || g.opts.Mode == "session" {
+		transports++
+	}
+	// The count is in place before any transport can report.
+	g.pending.Store(transports)
+	if transports == 0 {
+		g.readyOnce.Do(func() { close(g.ready) })
 	}
 	if g.opts.P2PPath != "" {
 		start(func() error { return g.serveP2P(ctx) })
@@ -260,6 +301,9 @@ func (g *Gateway) emitSignal(path dbus.ObjectPath, iface, member string, values 
 type healthPoint struct {
 	state string // "ok" | "cooling" | "disabled"
 	fails int
+	// coolingUntil is the router's cooldown expiry while state is "cooling";
+	// zero otherwise.
+	coolingUntil time.Time
 }
 
 // healthSnapshot merges the router's source view (enabled flags) with its
@@ -278,17 +322,29 @@ func (g *Gateway) healthSnapshot() map[int64]healthPoint {
 			p.state = "disabled"
 		}
 		for _, h := range health {
-			if h.ID == s.ID {
-				p.fails = h.ConsecutiveFails
-				if h.CoolingUntil.After(now) && p.state != "disabled" {
-					p.state = "cooling"
-				}
-				break
+			if h.ID != s.ID {
+				continue
 			}
+			p.fails = h.ConsecutiveFails
+			if h.CoolingUntil.After(now) && p.state != "disabled" {
+				p.state = "cooling"
+				p.coolingUntil = h.CoolingUntil
+			}
+			break
 		}
 		byID[s.ID] = p
 	}
 	return byID
+}
+
+// coolingUntilRFC3339 renders a cooldown expiry for the wire's
+// SourceHealth.cooling_until: RFC3339 in UTC, "" while the source is not
+// cooling (a zero time).
+func coolingUntilRFC3339(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
 }
 
 // pollHealth watches the router and emits SourceHealthChanged whenever a

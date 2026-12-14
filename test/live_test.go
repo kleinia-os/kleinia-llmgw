@@ -6,7 +6,8 @@
 //
 // Required env (no defaults — the tests are skipped when any is unset):
 // LLMGW_TEST_KEY (upstream API key), LLMGW_TEST_BASE (upstream base URL),
-// LLMGW_TEST_MODEL (upstream model id). Optional: LLMGW_BIN_DIR (default ../bin).
+// LLMGW_TEST_MODEL (upstream model id). Optional: LLMGW_BIN_DIR (default
+// ../build-out, where `just build` puts llmgwd and llmgwctl).
 package test
 
 import (
@@ -54,7 +55,7 @@ func TestMain(m *testing.M) {
 		fmt.Println("LLMGW_TEST_BASE / LLMGW_TEST_MODEL not set; skipping live tests")
 		os.Exit(0)
 	}
-	binDir := envOr("LLMGW_BIN_DIR", "../bin")
+	binDir := envOr("LLMGW_BIN_DIR", "../build-out")
 	tmp, _ := os.MkdirTemp("", "llmgw-live-*")
 	dbPath := tmp + "/state.db"
 
@@ -70,6 +71,14 @@ func TestMain(m *testing.M) {
 		"--type", "openai-responses", "--base", base, "--key", apiKey,
 		"--model", "dsr-flash="+model); err != nil {
 		fmt.Println("source add (responses):", err)
+		os.Exit(1)
+	}
+	// The same upstream through the Messages transport: chat→messages and
+	// messages→messages under alias dsr-anth.
+	if err := run(binDir+"/llmgwctl", "--db", dbPath, "source", "add", "primary-anth",
+		"--type", "anthropic", "--base", base, "--key", apiKey,
+		"--model", "dsr-anth="+model); err != nil {
+		fmt.Println("source add (anthropic):", err)
 		os.Exit(1)
 	}
 	out, err := runOut(binDir+"/llmgwctl", "--db", dbPath, "key", "add", "livetest")
@@ -618,9 +627,83 @@ func TestResponsesUpstreamSameFormat(t *testing.T) {
 	}
 }
 
+// TestMessagesUpstreamChatClient drives the Anthropic Messages transport
+// upstream through a chat-completions client (cross-format translation) under
+// the dsr-anth alias.
+func TestMessagesUpstreamChatClient(t *testing.T) {
+	resp, body := gwDo(t, "POST", "/v1/chat/completions", map[string]any{
+		"model": "dsr-anth", "max_tokens": 256, "temperature": 0,
+		"messages": []map[string]string{{"role": "user", "content": "只回复两个字：成功"}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	var r struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		t.Fatalf("bad json: %v: %s", err, body)
+	}
+	if len(r.Choices) != 1 {
+		t.Fatalf("no choices: %s", body)
+	}
+	if r.Choices[0].Message.Content == "" && r.Choices[0].FinishReason != "length" {
+		t.Fatalf("no content and not truncated: %s", body)
+	}
+	if r.Usage.PromptTokens == 0 || r.Usage.CompletionTokens == 0 {
+		t.Fatalf("usage not normalized: %s", body)
+	}
+}
+
+func TestMessagesUpstreamSameFormat(t *testing.T) {
+	resp, body := gwDo(t, "POST", "/v1/messages", map[string]any{
+		"model": "dsr-anth", "max_tokens": 256,
+		"messages": []map[string]string{{"role": "user", "content": "只回复两个字：成功"}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	var r struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		StopReason string `json:"stop_reason"`
+		Usage      struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		t.Fatalf("bad json: %v: %s", err, body)
+	}
+	hasText := false
+	for _, c := range r.Content {
+		if c.Type == "text" && c.Text != "" {
+			hasText = true
+		}
+	}
+	if !hasText && r.StopReason != "max_tokens" {
+		t.Fatalf("no text block and not truncated (stop_reason=%s): %s", r.StopReason, body)
+	}
+	if r.Usage.InputTokens == 0 || r.Usage.OutputTokens == 0 {
+		t.Fatalf("no usage: %s", body)
+	}
+}
+
 // TestChatToolsForced pins the named tool_choice encoding through the
-// openai-chat upstream (matrix check 2026-11-04 caught {"type":"tool"} being
-// sent where OpenAI requires {"type":"function"}).
+// openai-chat upstream: OpenAI spells a named choice {"type":"function",
+// "function":{"name":...}}; {"type":"tool"} is the Anthropic spelling and
+// the upstream rejects it.
 func TestChatToolsForced(t *testing.T) {
 	resp, body := gwDo(t, "POST", "/v1/chat/completions", map[string]any{
 		"model": model, "max_tokens": 256, "temperature": 0,

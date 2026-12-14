@@ -2,6 +2,7 @@ package openairesponses
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 
 	"kleinia.io/llmgw/internal/ir"
@@ -13,37 +14,76 @@ import (
 type wireError struct {
 	Message string `json:"message"`
 	Type    string `json:"type"`
-	Code    string `json:"code"`
-	Param   string `json:"param"`
+	// Code and Param are spelled as a string by OpenAI ("invalid_api_key")
+	// and as a number by several OpenAI-compatible gateways (429), so both
+	// are read untyped and rendered by text.
+	Code  any `json:"code"`
+	Param any `json:"param"`
+}
+
+// text renders an untyped envelope member: strings as they are, numbers in
+// their shortest form, everything else (null, objects) as absent.
+func text(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		return strconv.FormatInt(int64(x), 10)
+	}
+	return ""
 }
 
 const maxErrBodySnippet = 200 // bytes of raw body kept when no envelope parses
 
-// errorFromEnvelope classifies a parsed error envelope into *ir.UpstreamError.
-// raw may be nil (status:"failed" without an error object) or unparseable;
-// both fall back to the raw-body snippet.
-func errorFromEnvelope(raw json.RawMessage, body []byte) error {
+// classifyEnvelope classifies a parsed error envelope into *ir.UpstreamError.
+// raw may be null or absent (a status:"failed" response without an error
+// object) or unparseable; nil is returned then and the caller reports the raw
+// body instead.
+func classifyEnvelope(raw json.RawMessage) *ir.UpstreamError {
 	var env wireError
-	if len(raw) == 0 || json.Unmarshal(raw, &env) != nil || strings.TrimSpace(env.Message) == "" {
-		return unparseableUpstreamError(body, nil)
+	if isNull(raw) || json.Unmarshal(raw, &env) != nil {
+		return nil
 	}
-	return classifyUpstreamError(strings.TrimSpace(env.Message), env.Type, env.Code)
+	msg := strings.TrimSpace(env.Message)
+	if msg == "" {
+		return nil
+	}
+	return classifyUpstreamError(msg, env.Type, text(env.Code))
 }
 
-// unparseableUpstreamError is the fallback: ErrUpstream plus a truncated copy
-// of the raw body (HTML error pages, proxy garbage, ...).
-func unparseableUpstreamError(body []byte, cause error) error {
+// bodySnippet is the leading slice of an upstream body kept for error
+// messages when no envelope can be read from it.
+func bodySnippet(body []byte) string {
 	msg := strings.TrimSpace(string(body))
 	if msg == "" {
 		msg = "empty upstream body"
 	}
-	if cause != nil {
-		msg = "malformed JSON: " + msg
-	}
 	if len(msg) > maxErrBodySnippet {
 		msg = msg[:maxErrBodySnippet]
 	}
-	return &ir.UpstreamError{Status: 502, Kind: ir.ErrUpstream, Message: msg, Retryable: true}
+	return msg
+}
+
+// unparseableUpstreamError is the fallback for bodies no envelope can be read
+// from: ErrUpstream plus a truncated copy of the raw body (HTML error pages,
+// proxy garbage, ...). Status is 502; the server overrides it with the real
+// HTTP status of the response.
+func unparseableUpstreamError(body []byte, cause error) *ir.UpstreamError {
+	msg := bodySnippet(body)
+	if cause != nil {
+		msg = "malformed JSON: " + msg
+	}
+	return &ir.UpstreamError{Status: 502, Kind: ir.ErrUpstream, Message: msg}
+}
+
+// notAResponseError reports a body that is valid JSON but not a response
+// object. Status is 0: the response carried no failure status, and the server
+// maps 0 to its gateway-error status.
+func notAResponseError(body []byte) *ir.UpstreamError {
+	return &ir.UpstreamError{
+		Status: 0, Kind: ir.ErrUpstream,
+		Message: "upstream returned a body that is not a response object: " + bodySnippet(body),
+	}
 }
 
 // classifyUpstreamError maps envelope text onto UpstreamError kinds with a
@@ -62,7 +102,7 @@ func classifyUpstreamError(msg, typ, code string) *ir.UpstreamError {
 	case containsAny(all, forbiddenSignals):
 		return &ir.UpstreamError{Status: 403, Kind: ir.ErrInvalidKey, Message: msg}
 	case containsAny(all, rateLimitSignals):
-		return &ir.UpstreamError{Status: 429, Kind: ir.ErrRateLimited, Message: msg, Retryable: true}
+		return &ir.UpstreamError{Status: 429, Kind: ir.ErrRateLimited, Message: msg}
 	case containsAny(all, quotaSignals):
 		return &ir.UpstreamError{Status: 429, Kind: ir.ErrQuota, Message: msg}
 	case containsAny(all, contextSignals):
@@ -70,13 +110,13 @@ func classifyUpstreamError(msg, typ, code string) *ir.UpstreamError {
 	case containsAny(all, notFoundSignals):
 		return &ir.UpstreamError{Status: 404, Kind: ir.ErrNotFound, Message: msg}
 	case strings.Contains(t, "invalid_request"), containsAny(all, badRequestSignals):
-		// Our request is malformed for this upstream; retrying an identical
-		// request will not help.
+		// Our request is malformed for this upstream; another upstream may
+		// accept it.
 		return &ir.UpstreamError{Status: 400, Kind: ir.ErrUpstream, Message: msg}
 	default:
 		// Unknown envelope: assume a transient gateway problem; the server
-		// overrides status/retryable from the real HTTP response anyway.
-		return &ir.UpstreamError{Status: 502, Kind: ir.ErrUpstream, Message: msg, Retryable: true}
+		// overrides the status from the real HTTP response anyway.
+		return &ir.UpstreamError{Status: 502, Kind: ir.ErrUpstream, Message: msg}
 	}
 }
 

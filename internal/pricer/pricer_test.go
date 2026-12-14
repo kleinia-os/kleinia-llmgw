@@ -1,4 +1,4 @@
-package server
+package pricer
 
 import (
 	"encoding/json"
@@ -11,6 +11,15 @@ import (
 
 func fp(v float64) *float64 { return &v }
 
+func load(t *testing.T, path string) *Pricer {
+	t.Helper()
+	p, err := LoadPrices(path)
+	if err != nil {
+		t.Fatalf("LoadPrices(%q): %v", path, err)
+	}
+	return p
+}
+
 func almostEq(got, want float64) bool { return got > want-1e-9 && got < want+1e-9 }
 
 // TestCostFourComponents 验证四分量计价公式（IR 语义：cache read 是
@@ -21,7 +30,7 @@ func almostEq(got, want float64) bool { return got > want-1e-9 && got < want+1e-
 //	→ (1_200_000−200_000)×0.14 + 200_000×0.014 + 800_000×0.42
 //	  + 100_000×0.175 = 0.14 + 0.0028 + 0.336 + 0.0175 = 0.4963
 func TestCostFourComponents(t *testing.T) {
-	p := LoadPrices("")
+	p := load(t, "")
 	if err := p.Set("m", ModelPrice{
 		InputPerMTok: fp(0.14), OutputPerMTok: fp(0.42),
 		CacheReadPerMTok: fp(0.014), CacheWritePerMTok: fp(0.175),
@@ -39,7 +48,7 @@ func TestCostFourComponents(t *testing.T) {
 
 // TestCostDisabledComponents：未启用分量的语义。
 func TestCostDisabledComponents(t *testing.T) {
-	p := LoadPrices("")
+	p := load(t, "")
 	// 只有 in/out：缓存读并入输入价（保守），缓存写不计费
 	if err := p.Set("plain", ModelPrice{
 		InputPerMTok: fp(0.1), OutputPerMTok: fp(0.4),
@@ -80,7 +89,7 @@ func TestCostDisabledComponents(t *testing.T) {
 }
 
 func TestPricerValidation(t *testing.T) {
-	p := LoadPrices("")
+	p := load(t, "")
 	if err := p.Set("", ModelPrice{InputPerMTok: fp(1)}); err == nil {
 		t.Fatal("empty alias accepted")
 	}
@@ -97,7 +106,7 @@ func TestPricerValidation(t *testing.T) {
 
 func TestPricerSetRemovePersist(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "prices.json")
-	p := LoadPrices(path)
+	p := load(t, path)
 
 	if got := p.Cost("m1", ir.Usage{InputTokens: 1000}); got != nil {
 		t.Fatalf("cost before pricing = %v, want nil", *got)
@@ -113,7 +122,7 @@ func TestPricerSetRemovePersist(t *testing.T) {
 		t.Fatalf("cost after Set = %v, want 2.0", c)
 	}
 	// 落盘并在重载后保留（旧形状：无缓存分量的两键 JSON）
-	p2 := LoadPrices(path)
+	p2 := load(t, path)
 	c2 := p2.Cost("m1", ir.Usage{InputTokens: 1_000_000})
 	if c2 == nil || !almostEq(*c2, 0.5) {
 		t.Fatalf("cost after reload = %v, want 0.5", c2)
@@ -139,7 +148,7 @@ func TestPricerSetRemovePersist(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Set m2: %v", err)
 	}
-	p3 := LoadPrices(path)
+	p3 := load(t, path)
 	c3 := p3.Cost("m2", ir.Usage{
 		InputTokens: 2_000_000, CacheWriteTokens: 1_000_000,
 	})
@@ -169,11 +178,58 @@ func jsonToMap(t *testing.T, raw []byte) map[string]any {
 }
 
 func TestPricerListSorted(t *testing.T) {
-	p := LoadPrices("")
+	p := load(t, "")
 	_ = p.Set("b", ModelPrice{InputPerMTok: fp(1)})
 	_ = p.Set("a", ModelPrice{OutputPerMTok: fp(1)})
 	list := p.List()
 	if len(list) != 2 || list[0].Alias != "a" || list[1].Alias != "b" {
 		t.Fatalf("List = %v", list)
+	}
+}
+
+func TestLoadPricesRejectsMalformedTable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "prices.json")
+	if err := os.WriteFile(path, []byte(`{"models": {"m": "free"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadPrices(path); err == nil {
+		t.Fatal("malformed price table loaded without an error")
+	}
+	if err := os.WriteFile(path, []byte(`{"models": {"m": {}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A priced entry with no enabled component is a table error, not an
+	// unpriced model.
+	if _, err := LoadPrices(path); err == nil {
+		t.Fatal("entry without any enabled component loaded without an error")
+	}
+}
+
+func TestMutationsPersistBeforeGoingLive(t *testing.T) {
+	// The table lives in a directory that cannot hold the tmp file, so the
+	// write fails: the in-memory table must stay unchanged.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "missing", "prices.json")
+	p := load(t, path)
+	if err := p.Set("m", ModelPrice{InputPerMTok: fp(1)}); err == nil {
+		t.Fatal("Set succeeded although the table could not be persisted")
+	}
+	if got := p.Cost("m", ir.Usage{InputTokens: 1_000_000}); got != nil {
+		t.Fatalf("unpersisted price went live: %v", *got)
+	}
+	if err := os.Mkdir(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Set("m", ModelPrice{InputPerMTok: fp(1)}); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if err := p.Remove("m"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if got := p.Cost("m", ir.Usage{InputTokens: 1_000_000}); got != nil {
+		t.Fatalf("removed price still applies: %v", *got)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(path), "prices.json.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("tmp file left behind: %v", err)
 	}
 }

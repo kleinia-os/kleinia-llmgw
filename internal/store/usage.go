@@ -34,6 +34,9 @@ type UsageRow struct {
 	Stream    bool
 	Status    int // HTTP status, or 0 for transport-level failures
 	Degraded  bool
+	// Estimated is true when In/Out are a local estimate because the
+	// upstream reported no usage.
+	Estimated bool
 
 	Session   string
 	ErrorKind string
@@ -46,63 +49,99 @@ func (s *Store) InsertUsage(u UsageRow) error {
 			ts, req_id, key_id, key_name, aid, source_id, source_name, client_format,
 			model_alias, upstream_model,
 			input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
-			cost_est, latency_ms, ttft_ms, stream, status, degraded, session, error_kind)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			cost_est, latency_ms, ttft_ms, stream, status, degraded, session, error_kind, estimated)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		u.TS, u.ReqID, u.KeyID, u.KeyName, u.AID, u.SourceID, u.SourceName, u.ClientFormat,
 		u.ModelAlias, u.UpstreamModel,
 		u.In, u.Out, u.CacheRead, u.CacheWrite, u.Reasoning,
-		u.Cost, u.LatencyMS, u.TTFTMS, u.Stream, u.Status, u.Degraded, u.Session, u.ErrorKind)
+		u.Cost, u.LatencyMS, u.TTFTMS, u.Stream, u.Status, u.Degraded, u.Session, u.ErrorKind,
+		u.Estimated)
 	if err != nil {
 		return fmt.Errorf("store: insert usage: %w", err)
 	}
 	return nil
 }
 
+// Window is one identity's live quota state: what it has consumed and when
+// each window starts to free up again.
+type Window struct {
+	// RPM and TPM count the last 60 seconds; Daily counts the current local
+	// calendar day (input+output tokens).
+	RPM, TPM, Daily int64
+	// RPMResetsAt and TPMResetsAt are when the oldest counted request leaves
+	// the rolling minute (zero when the window is empty).
+	RPMResetsAt, TPMResetsAt time.Time
+	// DailyResetsAt is the next local midnight.
+	DailyResetsAt time.Time
+}
+
 // AidWindows is KeyWindows for an AID-only identity (agentfs caller with no
 // bound key row): its live quota windows derived from usage rows.
-func (s *Store) AidWindows(aid string) (rpm, tpm, dailyTokens int64, err error) {
-	now := time.Now().UTC()
-	minuteAgo := now.Add(-time.Minute).Format(time.RFC3339)
-	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
-	row := s.db.QueryRow(`
-		SELECT
-			(SELECT COUNT(*) FROM usage
-				WHERE aid = ? AND datetime(ts) >= datetime(?)),
-			(SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage
-				WHERE aid = ? AND datetime(ts) >= datetime(?)),
-			(SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage
-				WHERE aid = ? AND datetime(ts) >= datetime(?))`,
-		aid, minuteAgo, aid, minuteAgo, aid, dayStart)
-	if err := row.Scan(&rpm, &tpm, &dailyTokens); err != nil {
-		return 0, 0, 0, fmt.Errorf("store: aid windows %s: %w", aid, err)
+func (s *Store) AidWindows(aid string) (Window, error) {
+	w, err := s.windows("aid = ?", aid)
+	if err != nil {
+		return Window{}, fmt.Errorf("store: aid windows %s: %w", aid, err)
 	}
-	return rpm, tpm, dailyTokens, nil
+	return w, nil
 }
 
 // KeyWindows returns a key's live quota windows in one round trip:
-// rpm is the number of its requests in the last 60 seconds, tpm the
-// input+output tokens in the last 60 seconds, and dailyTokens the
-// input+output tokens since the current UTC day began.
+// RPM is the number of its requests in the last 60 seconds, TPM the
+// input+output tokens in the last 60 seconds, and Daily the input+output
+// tokens since the current local day began. The *ResetsAt fields say when
+// each window next frees up, which is what Retry-After must point at.
 //
 // Window bounds are computed with SQLite datetime() over the RFC3339Nano
 // ts column (second granularity), so rows remain greppable text.
-func (s *Store) KeyWindows(keyID int64) (rpm, tpm, dailyTokens int64, err error) {
-	now := time.Now().UTC()
-	minuteAgo := now.Add(-time.Minute).Format(time.RFC3339)
-	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+func (s *Store) KeyWindows(keyID int64) (Window, error) {
+	w, err := s.windows("key_id = ?", keyID)
+	if err != nil {
+		return Window{}, fmt.Errorf("store: key windows %d: %w", keyID, err)
+	}
+	return w, nil
+}
+
+// windows computes the quota windows over the usage rows matching where.
+func (s *Store) windows(where string, arg any) (Window, error) {
+	now := s.now()
+	minuteAgo := now.Add(-time.Minute).UTC().Format(time.RFC3339)
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	w := Window{DailyResetsAt: dayStart.AddDate(0, 0, 1)}
+	var oldestMinute, oldestTPM sql.NullString
 	row := s.db.QueryRow(`
 		SELECT
 			(SELECT COUNT(*) FROM usage
-				WHERE key_id = ? AND datetime(ts) >= datetime(?)),
+				WHERE `+where+` AND datetime(ts) >= datetime(?)),
 			(SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage
-				WHERE key_id = ? AND datetime(ts) >= datetime(?)),
+				WHERE `+where+` AND datetime(ts) >= datetime(?)),
 			(SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage
-				WHERE key_id = ? AND datetime(ts) >= datetime(?))`,
-		keyID, minuteAgo, keyID, minuteAgo, keyID, dayStart)
-	if err := row.Scan(&rpm, &tpm, &dailyTokens); err != nil {
-		return 0, 0, 0, fmt.Errorf("store: key windows %d: %w", keyID, err)
+				WHERE `+where+` AND datetime(ts) >= datetime(?)),
+			(SELECT MIN(ts) FROM usage
+				WHERE `+where+` AND datetime(ts) >= datetime(?)),
+			(SELECT MIN(ts) FROM usage
+				WHERE `+where+` AND datetime(ts) >= datetime(?)
+					AND input_tokens + output_tokens > 0)`,
+		arg, minuteAgo, arg, minuteAgo, arg, dayStart.UTC().Format(time.RFC3339),
+		arg, minuteAgo, arg, minuteAgo)
+	if err := row.Scan(&w.RPM, &w.TPM, &w.Daily, &oldestMinute, &oldestTPM); err != nil {
+		return Window{}, fmt.Errorf("store: windows: %w", err)
 	}
-	return rpm, tpm, dailyTokens, nil
+	w.RPMResetsAt = leavesMinute(oldestMinute)
+	w.TPMResetsAt = leavesMinute(oldestTPM)
+	return w, nil
+}
+
+// leavesMinute returns when a row stamped at ts exits the rolling 60-second
+// window (zero for a NULL stamp).
+func leavesMinute(ts sql.NullString) time.Time {
+	if !ts.Valid {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, ts.String)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.Add(time.Minute)
 }
 
 // Agg is one usage aggregate (per key, model or source). CostEst is nil
@@ -175,7 +214,7 @@ const usageSelect = `
 			input_tokens, output_tokens, COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0),
 			COALESCE(reasoning_tokens, 0), cost_est, COALESCE(latency_ms, 0), COALESCE(ttft_ms, 0),
 			COALESCE(stream, 0), COALESCE(status, 0), COALESCE(degraded, 0),
-			COALESCE(session, ''), COALESCE(error_kind, '')`
+			COALESCE(session, ''), COALESCE(error_kind, ''), COALESCE(estimated, 0)`
 
 func scanUsageRows(rows *sql.Rows) ([]UsageRow, error) {
 	defer rows.Close()
@@ -187,7 +226,7 @@ func scanUsageRows(rows *sql.Rows) ([]UsageRow, error) {
 			&u.ClientFormat, &u.ModelAlias, &u.UpstreamModel,
 			&u.In, &u.Out, &u.CacheRead, &u.CacheWrite, &u.Reasoning,
 			&cost, &u.LatencyMS, &u.TTFTMS, &u.Stream, &u.Status, &u.Degraded,
-			&u.Session, &u.ErrorKind); err != nil {
+			&u.Session, &u.ErrorKind, &u.Estimated); err != nil {
 			return nil, fmt.Errorf("store: recent usage: %w", err)
 		}
 		if cost.Valid {

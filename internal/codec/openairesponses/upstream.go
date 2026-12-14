@@ -14,52 +14,65 @@ import (
 
 // ---- outbound request building ----
 
-// upstreamBody is the outbound /responses request body. Extra carries Raw
-// pass-through fields (store, metadata, reasoning, ...) merged in at marshal
-// time; owned fields always win on collision.
+// CheckCrossProtocol reports whether req translates into the Responses
+// protocol: it fails only on the features listed in req.Unsupported.
+// Sampling.Stop, Seed and TopK have no Responses spelling and are simply not
+// sent, so they never block translation.
+func CheckCrossProtocol(req ir.Request) error {
+	return req.UnsupportedErr("OpenAI Responses")
+}
+
+// upstreamBody is the outbound /responses request body this codec serializes
+// from the IR.
 type upstreamBody struct {
-	Model           string    `json:"model"`
-	Instructions    string    `json:"instructions,omitempty"`
-	Input           []any     `json:"input"`
-	MaxOutputTokens int64     `json:"max_output_tokens,omitempty"` // 0 = unset: official spec makes it optional, the upstream accepts omission
-	Temperature     *float64  `json:"temperature,omitempty"`
-	TopP            *float64  `json:"top_p,omitempty"`
-	Tools           []upFnDef `json:"tools,omitempty"`
-	ToolChoice      any       `json:"tool_choice,omitempty"` // string or {"type":"function","name":...}
-	Stream          bool      `json:"stream,omitempty"`
-
-	Extra map[string]json.RawMessage `json:"-"`
+	Model           string       `json:"model"`
+	Instructions    string       `json:"instructions,omitempty"`
+	Input           []any        `json:"input"`
+	MaxOutputTokens int64        `json:"max_output_tokens,omitempty"` // 0 = unset: official spec makes it optional, the upstream accepts omission
+	Temperature     *float64     `json:"temperature,omitempty"`
+	TopP            *float64     `json:"top_p,omitempty"`
+	Reasoning       *upReasoning `json:"reasoning,omitempty"`
+	Text            *upText      `json:"text,omitempty"`
+	Tools           []upFnDef    `json:"tools,omitempty"`
+	ToolChoice      any          `json:"tool_choice,omitempty"` // "auto" | "none" | "required" or {"type":"function","name":...}
+	Stream          bool         `json:"stream,omitempty"`
 }
 
-// MarshalJSON merges the Extra pass-through fields after the owned fields.
-func (b upstreamBody) MarshalJSON() ([]byte, error) {
-	type plain upstreamBody
-	base, err := json.Marshal(plain(b))
-	if err != nil {
-		return nil, err
+type upReasoning struct {
+	Effort string `json:"effort"`
+}
+
+type upText struct {
+	Format *upResponseFormat `json:"format"`
+}
+
+// upResponseFormat is the flat Responses spelling of a response format.
+type upResponseFormat struct {
+	Type   string          `json:"type"` // "json_object" | "json_schema"
+	Name   string          `json:"name,omitempty"`
+	Strict *bool           `json:"strict,omitempty"`
+	Schema json.RawMessage `json:"schema,omitempty"`
+}
+
+// newUpResponseFormat renders an IR response format in the flat Responses
+// shape. The result is nil when there is no format to send (none requested,
+// or plain text). A format the Responses protocol cannot spell — an unknown
+// type, or json_schema without name or schema — is an error.
+func newUpResponseFormat(rf *ir.ResponseFormat) (*upResponseFormat, error) {
+	if rf == nil || rf.Type == "" || rf.Type == "text" {
+		return nil, nil
 	}
-	if len(b.Extra) == 0 {
-		return base, nil
-	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(base, &obj); err != nil {
-		return nil, err
-	}
-	for k, v := range b.Extra {
-		if _, taken := obj[k]; taken {
-			continue
+	switch rf.Type {
+	case "json_object":
+		return &upResponseFormat{Type: rf.Type}, nil
+	case "json_schema":
+		if rf.Name == "" || isNull(rf.Schema) {
+			return nil, errors.New("responses: json_schema response format requires name and schema")
 		}
-		obj[k] = v
+		return &upResponseFormat{Type: rf.Type, Name: rf.Name, Strict: rf.Strict, Schema: rf.Schema}, nil
+	default:
+		return nil, fmt.Errorf("responses: response format type %q has no OpenAI Responses spelling", rf.Type)
 	}
-	return json.Marshal(obj)
-}
-
-// upstreamOwnedFields are the body fields this codec serializes itself; Raw
-// entries with these keys are never passed through (they would collide).
-var upstreamOwnedFields = map[string]bool{
-	"model": true, "instructions": true, "input": true, "tools": true,
-	"tool_choice": true, "max_output_tokens": true, "temperature": true,
-	"top_p": true, "stream": true,
 }
 
 type upFnDef struct {
@@ -67,6 +80,7 @@ type upFnDef struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
+	Strict      *bool           `json:"strict,omitempty"`
 }
 
 type upNamedToolChoice struct {
@@ -75,8 +89,9 @@ type upNamedToolChoice struct {
 }
 
 type upInputPart struct {
-	Type     string `json:"type"` // input_text | output_text | input_image
+	Type     string `json:"type"` // input_text | output_text | refusal | input_image
 	Text     string `json:"text,omitempty"`
+	Refusal  string `json:"refusal,omitempty"`
 	ImageURL string `json:"image_url,omitempty"`
 }
 
@@ -100,12 +115,17 @@ type upFunctionCallOutputItem struct {
 }
 
 // BuildUpstreamRequest builds the outbound POST {baseURL}/responses request
-// with Bearer auth. model is the concrete upstream model name (the client
-// alias is already resolved by the router).
+// with Bearer auth for a request translated from another protocol. model is
+// the concrete upstream model name (the client alias is already resolved by
+// the router).
 func BuildUpstreamRequest(ctx context.Context, baseURL, apiKey, model string, req ir.Request, stream bool) (*http.Request, error) {
 	items, instructions := upstreamInput(req.Messages)
 	if len(items) == 0 {
 		return nil, errors.New("responses: no input items to send")
+	}
+	format, err := newUpResponseFormat(req.ResponseFormat)
+	if err != nil {
+		return nil, err
 	}
 	body := upstreamBody{
 		Model:           model,
@@ -116,12 +136,19 @@ func BuildUpstreamRequest(ctx context.Context, baseURL, apiKey, model string, re
 		TopP:            req.Sampling.TopP,
 		Stream:          stream,
 	}
+	if req.Sampling.ReasoningEffort != "" {
+		body.Reasoning = &upReasoning{Effort: req.Sampling.ReasoningEffort}
+	}
+	if format != nil {
+		body.Text = &upText{Format: format}
+	}
 	for _, t := range req.Tools {
 		if t.Name == "" {
 			continue
 		}
 		body.Tools = append(body.Tools, upFnDef{
-			Type: "function", Name: t.Name, Description: t.Description, Parameters: t.ParametersJSON,
+			Type: "function", Name: t.Name, Description: t.Description,
+			Parameters: t.ParametersJSON, Strict: t.Strict,
 		})
 	}
 	switch {
@@ -131,14 +158,52 @@ func BuildUpstreamRequest(ctx context.Context, baseURL, apiKey, model string, re
 	default: // auto / none / required share the Responses spellings
 		body.ToolChoice = string(req.ToolChoice.Type)
 	}
-	body.Extra = passthroughExtras(req.Raw)
 
 	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("responses: build upstream body: %w", err)
 	}
+	return newUpstreamRequest(ctx, baseURL, apiKey, stream, b)
+}
+
+// BuildUpstreamRequestRaw builds the outbound POST {baseURL}/responses request
+// with Bearer auth for a client that speaks the Responses protocol itself.
+// body is the client's original request object with only two members
+// rewritten: model becomes the concrete upstream model name and stream the
+// given flag (both are always present in the result). Every other member is
+// carried to the upstream as sent — the object is re-encoded with sorted keys
+// and compact whitespace, but no member is dropped or altered.
+func BuildUpstreamRequestRaw(ctx context.Context, baseURL, apiKey, model string, body []byte, stream bool) (*http.Request, error) {
+	obj, err := decodeObject(body)
+	if err != nil {
+		return nil, err
+	}
+	modelJSON, err := json.Marshal(model)
+	if err != nil {
+		return nil, fmt.Errorf("responses: encode model: %w", err)
+	}
+	streamJSON, err := json.Marshal(stream)
+	if err != nil {
+		return nil, fmt.Errorf("responses: encode stream: %w", err)
+	}
+	obj["model"] = modelJSON
+	obj["stream"] = streamJSON
+
+	var buf bytes.Buffer
+	// No HTML escaping: the client's strings must reach the upstream byte for byte.
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(obj); err != nil {
+		return nil, fmt.Errorf("responses: build upstream body: %w", err)
+	}
+	return newUpstreamRequest(ctx, baseURL, apiKey, stream, bytes.TrimRight(buf.Bytes(), "\n"))
+}
+
+// newUpstreamRequest assembles the outbound POST {baseURL}/responses with
+// Bearer auth; stream selects the Accept header.
+func newUpstreamRequest(ctx context.Context, baseURL, apiKey string, stream bool, body []byte) (*http.Request, error) {
 	url := strings.TrimRight(baseURL, "/") + "/responses"
-	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +223,8 @@ func BuildUpstreamRequest(ctx context.Context, baseURL, apiKey, model string, re
 // preserved, so a PartToolUse item always lands directly before the
 // function_call_output item carrying its result. Assistant PartThinking is
 // dropped: the upstream produces no reasoning signatures, so replaying the raw text
-// would be rejected or poison the next turn.
+// would be rejected or poison the next turn. A PartRefusal becomes a refusal
+// content part of the message.
 func upstreamInput(msgs []ir.Message) ([]any, []string) {
 	var items []any
 	var system []string
@@ -190,6 +256,8 @@ func upstreamInput(msgs []ir.Message) ([]any, []string) {
 					if p.Text != "" {
 						parts = append(parts, upInputPart{Type: "output_text", Text: p.Text})
 					}
+				case ir.PartRefusal:
+					parts = append(parts, upInputPart{Type: "refusal", Refusal: p.Text})
 				case ir.PartImage:
 					parts = append(parts, upInputPart{Type: "input_image", ImageURL: p.ImageURL})
 				case ir.PartToolUse:
@@ -215,6 +283,8 @@ func upstreamInput(msgs []ir.Message) ([]any, []string) {
 					if p.Text != "" {
 						parts = append(parts, upInputPart{Type: "input_text", Text: p.Text})
 					}
+				case ir.PartRefusal:
+					parts = append(parts, upInputPart{Type: "refusal", Refusal: p.Text})
 				case ir.PartImage:
 					parts = append(parts, upInputPart{Type: "input_image", ImageURL: p.ImageURL})
 				}
@@ -225,26 +295,6 @@ func upstreamInput(msgs []ir.Message) ([]any, []string) {
 		}
 	}
 	return items, system
-}
-
-// passthroughExtras selects Raw fields safe to re-send to a Responses
-// upstream (store, metadata, reasoning, ...): valid non-null JSON whose key
-// does not collide with a field this codec serializes itself.
-func passthroughExtras(raw map[string]json.RawMessage) map[string]json.RawMessage {
-	if len(raw) == 0 {
-		return nil
-	}
-	var out map[string]json.RawMessage
-	for k, v := range raw {
-		if upstreamOwnedFields[k] || len(v) == 0 || string(v) == "null" || !json.Valid(v) {
-			continue
-		}
-		if out == nil {
-			out = map[string]json.RawMessage{}
-		}
-		out[k] = v
-	}
-	return out
 }
 
 // ---- inbound response body parsing ----
@@ -278,16 +328,21 @@ func (u *upUsage) toIR() ir.Usage {
 	return out
 }
 
+// upOutputItem is one item of a response's output array; the members that
+// apply depend on Type.
 type upOutputItem struct {
 	Type string `json:"type"`
-	// reasoning
+	// reasoning: the summary texts
 	Summary []struct {
 		Text string `json:"text"`
 	} `json:"summary"`
-	// message
+	// reasoning: reasoning_text parts (some upstreams put the reasoning here
+	// instead of a summary; encrypted parts carry no text); message:
+	// output_text and refusal parts
 	Content []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type    string `json:"type"`
+		Text    string `json:"text"`
+		Refusal string `json:"refusal"`
 	} `json:"content"`
 	// function_call
 	CallID    string `json:"call_id"`
@@ -297,6 +352,8 @@ type upOutputItem struct {
 
 type upResponse struct {
 	ID                string          `json:"id"`
+	Object            string          `json:"object"`
+	Type              string          `json:"type"` // used instead of object as the discriminator by some upstreams
 	Model             string          `json:"model"`
 	Status            string          `json:"status"`
 	Error             json.RawMessage `json:"error"`
@@ -308,21 +365,36 @@ type upResponse struct {
 	Usage  *upUsage       `json:"usage"`
 }
 
-// ParseUpstreamBody parses a complete non-streaming upstream body. Error
-// bodies (the new-api envelope {"error":{...}} / {"new_api_error":{...}} the upstream
+// ParseUpstreamBody parses a complete non-streaming upstream body.
+//
+// Error bodies (the new-api envelope {"error":{...}} / {"new_api_error":{...}} the upstream
 // emits, or status:"failed" responses) return *ir.UpstreamError with the best
 // Kind/status guess from the envelope text; the server stamps the real HTTP
-// status over it.
+// status over it. A body that is not a response object — valid JSON of
+// another shape, no output array, or an object/type discriminator other than
+// "response" — returns an *ir.UpstreamError with Status 0.
 func ParseUpstreamBody(body []byte) (ir.Response, error) {
 	var r upResponse
 	if err := json.Unmarshal(body, &r); err != nil {
+		var te *json.UnmarshalTypeError
+		if errors.As(err, &te) {
+			return ir.Response{}, notAResponseError(body)
+		}
 		return ir.Response{}, unparseableUpstreamError(body, err)
 	}
 	if !isNull(r.Error) || !isNull(r.NewAPIError) || r.Status == "failed" {
-		return ir.Response{}, errorFromEnvelope(firstRaw(r.Error, r.NewAPIError), body)
+		ue := classifyEnvelope(firstRaw(r.Error, r.NewAPIError))
+		if ue == nil {
+			ue = unparseableUpstreamError(body, nil)
+		}
+		return ir.Response{}, ue
 	}
-	if r.Output == nil && r.Model == "" && r.ID == "" && r.Usage == nil && r.Status == "" {
-		return ir.Response{}, unparseableUpstreamError(body, nil)
+	discriminator := r.Object
+	if discriminator == "" {
+		discriminator = r.Type
+	}
+	if r.Output == nil || (discriminator != "" && discriminator != "response") {
+		return ir.Response{}, notAResponseError(body)
 	}
 
 	res := ir.Response{Model: r.Model, Usage: r.Usage.toIR()}
@@ -334,19 +406,32 @@ func ParseUpstreamBody(body []byte) (ir.Response, error) {
 			for _, s := range it.Summary {
 				sb.WriteString(s.Text)
 			}
+			for _, c := range it.Content {
+				sb.WriteString(c.Text)
+			}
 			if sb.Len() > 0 {
 				res.Content = append(res.Content, ir.Part{Type: ir.PartThinking, Text: sb.String()})
 			}
 		case "message":
-			var sb strings.Builder
-			for _, c := range it.Content {
-				if c.Type == "output_text" {
-					sb.WriteString(c.Text)
+			// The message's output_text parts read as one text part; a
+			// refusal reads as its own part where it occurs.
+			var text strings.Builder
+			flushText := func() {
+				if text.Len() > 0 {
+					res.Content = append(res.Content, ir.Part{Type: ir.PartText, Text: text.String()})
+					text.Reset()
 				}
 			}
-			if sb.Len() > 0 {
-				res.Content = append(res.Content, ir.Part{Type: ir.PartText, Text: sb.String()})
+			for _, c := range it.Content {
+				switch c.Type {
+				case "output_text":
+					text.WriteString(c.Text)
+				case "refusal":
+					flushText()
+					res.Content = append(res.Content, ir.Part{Type: ir.PartRefusal, Text: c.Refusal})
+				}
 			}
+			flushText()
 		case "function_call":
 			sawTool = true
 			res.Content = append(res.Content, ir.Part{

@@ -3,17 +3,15 @@
 // /v1/messages and the upstream format it speaks to Anthropic-compatible
 // providers.
 //
-// new-api-compatible specifics baked into the conversions (sampled in
-// testdata/):
+// Conversion rules that are not visible from the wire shapes:
 //   - usage: anthropic input_tokens EXCLUDES cache-read tokens while
 //     ir.Usage.InputTokens INCLUDES them (OpenAI semantics), so every
 //     boundary converts by adding/subtracting CacheReadTokens.
-//   - thinking blocks carry no signature, so they cannot be replayed to a
-//     strict upstream and are dropped when building requests.
-//   - the error body is the OpenAI-style envelope {"error":{...}} with type
-//     "new_api_error", not the official anthropic envelope; both are parsed.
-//   - max_tokens and the anthropic-version header are not enforced by such upstreams;
-//     we always send them anyway because real Anthropic requires both.
+//   - thinking blocks carry a signature that only the issuing upstream can
+//     verify; translated requests therefore drop them, forwarded ones keep
+//     them untouched.
+//   - max_tokens is required by the spec; a client request without it gets
+//     4096, both when translated and when forwarded.
 package anthropic
 
 import (
@@ -29,8 +27,8 @@ import (
 
 // defaultMaxTokens is substituted when a request carries no max_tokens. The
 // field is required by the anthropic spec, but new-api upstreams tolerate its
-// absence, so
-// parsing stays lenient and the default is filled in here.
+// absence, so parsing stays lenient and the default is filled in when the
+// upstream request is built.
 const defaultMaxTokens = 4096
 
 // anthropicVersion is the protocol version header sent upstream.
@@ -163,15 +161,18 @@ type imageSource struct {
 }
 
 // wireTool is an anthropic tool definition ({name, description, input_schema}).
+// Type is only read: a client may spell the optional "custom" or name a
+// server tool; translated requests never write it (see buildUpstreamBody).
 type wireTool struct {
+	Type        string          `json:"type,omitempty"`
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	InputSchema json.RawMessage `json:"input_schema,omitempty"`
 }
 
 // wireBlock is the union of every content block shape the codec accepts.
-// Unknown fields inside known block types (cache_control, signature, ...) are
-// ignored: the IR cannot express them.
+// Unknown fields inside known block types (cache_control, ...) belong to the
+// forwarded form and are not part of the IR.
 type wireBlock struct {
 	Type     string       `json:"type"`
 	Text     string       `json:"text"`
@@ -216,8 +217,7 @@ func rawToolInput(args string) json.RawMessage {
 }
 
 // toolResultOutput flattens a tool_result content field (plain string or
-// block array) into the plain text the IR carries; non-text blocks (images)
-// have no IR spelling and are dropped.
+// block array) into the plain text the IR carries.
 func toolResultOutput(raw json.RawMessage) string {
 	if len(raw) == 0 || string(raw) == "null" {
 		return ""
@@ -239,6 +239,27 @@ func toolResultOutput(raw json.RawMessage) string {
 	return strings.Join(texts, "\n")
 }
 
+// toolResultBlockTypes lists the block types of a tool_result content array
+// (a plain string yields nothing).
+func toolResultBlockTypes(raw json.RawMessage) []string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return nil
+	}
+	var blocks []wireBlock
+	if err := json.Unmarshal(raw, &blocks); err != nil {
+		return nil
+	}
+	types := make([]string, 0, len(blocks))
+	for _, b := range blocks {
+		types = append(types, b.Type)
+	}
+	return types
+}
+
 // newMessageID returns an anthropic-style id: "msg_" + 24 hex chars.
 func newMessageID() string {
 	var b [12]byte
@@ -250,4 +271,17 @@ func newMessageID() string {
 		}
 	}
 	return "msg_" + hex.EncodeToString(b[:])
+}
+
+// newToolUseID returns an anthropic-style tool_use id: "toolu_" + 24 hex
+// chars, for tool calls whose upstream left the id empty.
+func newToolUseID() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		now := time.Now().UnixNano()
+		for i := range b {
+			b[i] = byte(now >> (uint(i%8) * 8))
+		}
+	}
+	return "toolu_" + hex.EncodeToString(b[:])
 }

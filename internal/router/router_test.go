@@ -237,6 +237,23 @@ func TestPickExcluding(t *testing.T) {
 	}
 }
 
+func TestPreferredPriority(t *testing.T) {
+	primary := mksrc(1, "a", 10, 0, "model-a", "only-a")
+	fallback := mksrc(2, "b", 0, 0, "model-a", "only-b")
+	off := mksrc(3, "off", 20, 0, "model-a")
+	off.Enabled = false
+	r := New([]Source{primary, fallback, off})
+	if p, ok := r.PreferredPriority("model-a"); !ok || p != 10 {
+		t.Fatalf("model-a: %d, %v; want the enabled sources' highest priority", p, ok)
+	}
+	if p, ok := r.PreferredPriority("only-b"); !ok || p != 0 {
+		t.Fatalf("only-b: %d, %v; want 0", p, ok)
+	}
+	if p, ok := r.PreferredPriority("no-model"); ok {
+		t.Fatalf("no-model: %d, %v; want none", p, ok)
+	}
+}
+
 func TestSourcesSnapshot(t *testing.T) {
 	in := []Source{mksrc(1, "a", 5, 3, "model-a", "model-b")}
 	r := NewWithRand(rand.NewSource(10), in)

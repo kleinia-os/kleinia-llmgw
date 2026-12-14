@@ -1,27 +1,34 @@
 // Package openaichat implements the OpenAI Chat Completions wire format on
-// both sides of the gateway: it serves clients
-// that speak /v1/chat/completions and it drives OpenAI-compatible upstreams.
+// both sides of the gateway: it serves clients that speak
+// /v1/chat/completions and it drives OpenAI-compatible upstreams.
 //
 // The package is pure translation between the wire format and internal/ir:
-// no logging, no DB, no alias resolution, no sockets. new-api-compatible quirks
-// that shaped this codec:
+// no logging, no DB, no alias resolution, no sockets. A request to a
+// same-protocol upstream is not translated: BuildUpstreamRequestRaw forwards
+// the client's body with only the model and stream settings rewritten. A
+// cross-protocol request goes through the IR; features the IR cannot express
+// are listed in ir.Request.Unsupported and refused by CheckCrossProtocol
+// instead of being dropped. OpenAI-compatible upstream conventions handled
+// here:
 //
-//   - Assistant messages carry a non-standard "reasoning_content" field
-//     (a convention of several reasoning-model providers) both streaming and non-streaming; it maps to
-//     ir.PartThinking / EvThinkingDelta.
-//   - Streaming usage rides on the final finish_reason chunk (no separate
-//     empty-choices usage chunk, no stream_options required upstream-side).
+//   - Assistant messages carry a non-standard "reasoning_content" or
+//     "reasoning" field (conventions of several reasoning-model providers)
+//     both streaming and non-streaming; both map to ir.PartThinking /
+//     EvThinkingDelta. "refusal" maps to ir.PartRefusal / EvRefusalDelta.
+//   - Usage rides on the final finish_reason chunk, on a separate
+//     empty-choices chunk, or cumulatively on every chunk: each chunk with a
+//     non-null usage yields one EvUsage and the last one is authoritative.
 //   - Every stream chunk carries content and reasoning_content, one of them
 //     usually "" — empty deltas must be dropped, not forwarded.
-//   - Error bodies use the {"error":{"code","message","type":"new_api_error"}}
-//     envelope; HTTP 403 covers both unknown models and unauthorized tokens.
+//   - Error bodies use the {"error":{"code","message","type"}} envelope in
+//     the OpenAI spelling (type "invalid_request_error") and the new-api
+//     spelling (type "new_api_error"); HTTP 403 covers both unknown models
+//     and unauthorized tokens.
 package openaichat
 
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
-	"time"
 
 	"kleinia.io/llmgw/internal/ir"
 )
@@ -34,16 +41,28 @@ var _ interface {
 } = (*ClientStreamEncoder)(nil)
 
 var _ interface {
-	Line(line string) ([]ir.StreamEvent, error)
+	Event(name, data string) ([]ir.StreamEvent, error)
+	Finished() bool
 } = (*UpstreamStreamParser)(nil)
 
-// randID returns a fresh response id ("chatcmpl-<random hex>").
+// randHex returns n random bytes as lowercase hex. crypto/rand.Read never
+// returns an error: it aborts the program when the system source of
+// randomness fails.
+func randHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// randID returns a fresh response id ("chatcmpl-<24 hex chars>").
 func randID() string {
-	b := make([]byte, 12)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
-	}
-	return "chatcmpl-" + hex.EncodeToString(b)
+	return "chatcmpl-" + randHex(12)
+}
+
+// randToolID returns a fresh tool call id ("call_<16 hex chars>") for an
+// upstream tool call fragment that arrived without one.
+func randToolID() string {
+	return "call_" + randHex(8)
 }
 
 // finishFromWire maps an upstream finish_reason to IR. Unknown values (and

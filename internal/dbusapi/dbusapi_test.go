@@ -3,30 +3,35 @@ package dbusapi
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/godbus/dbus/v5"
 
+	"kleinia.io/llmgw/internal/pricer"
 	"kleinia.io/llmgw/internal/router"
-	"kleinia.io/llmgw/internal/server"
 	"kleinia.io/llmgw/internal/store"
 )
 
 // testEnv is one p2p gateway plus a connected godbus client. Everything runs
 // without a bus daemon: the client dials the daemon's unix socket directly.
 type testEnv struct {
-	g   *Gateway
-	st  *store.Store
-	rt  *router.Router
-	cli *dbus.Conn
-	obj dbus.BusObject
+	g    *Gateway
+	st   *store.Store
+	rt   *router.Router
+	cli  *dbus.Conn
+	obj  dbus.BusObject
+	sock string
 }
 
 func startEnv(t *testing.T) *testEnv {
@@ -41,7 +46,9 @@ func startEnv(t *testing.T) *testEnv {
 		t.Fatalf("open store: %v", err)
 	}
 	rt := router.New(nil)
-	refresh := func() { // mirrors server.(*Server).RefreshSources
+	refresh := func() {
+		// Republish the store's sources into the router, as the daemon
+		// does after every change made through the management plane.
 		srcs, err := st.ListSources()
 		if err != nil {
 			return
@@ -64,13 +71,16 @@ func startEnv(t *testing.T) *testEnv {
 		}
 		rt.Update(rs)
 	}
+	pr, err := pricer.LoadPrices(filepath.Join(dir, "prices.json"))
+	if err != nil {
+		t.Fatalf("load prices: %v", err)
+	}
 
 	// Keep the socket path short: unix sockets cap at ~104 bytes.
 	sock := filepath.Join(os.TempDir(), fmt.Sprintf("llmgw-dbus-%d.sock", time.Now().UnixNano()))
 	g, err := New(Options{
 		Mode: "p2p", P2PPath: sock, Store: st, Router: rt,
-		RefreshSources: refresh, HTTPAddr: "127.0.0.1:18484",
-		Pricer: server.LoadPrices(filepath.Join(dir, "prices.json")),
+		RefreshSources: refresh, HTTPAddr: "127.0.0.1:18484", Pricer: pr,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -88,10 +98,15 @@ func startEnv(t *testing.T) *testEnv {
 		os.Remove(sock)
 	})
 
-	// Wait for the socket, failing fast if Run died.
+	// Connect once the listener takes connections, failing fast if Run died.
+	// The socket node appears when it is bound, a hair before it listens, so
+	// a dial that finds no node yet or is refused is retried until the
+	// deadline.
+	var cli *dbus.Conn
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if _, err := os.Stat(sock); err == nil {
+		cli, err = dbus.Connect("unix:path=" + sock)
+		if err == nil {
 			break
 		}
 		select {
@@ -100,17 +115,12 @@ func startEnv(t *testing.T) *testEnv {
 		default:
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("p2p socket never appeared")
+			t.Fatalf("client connect (handshake/Hello): %v", err)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-
-	cli, err := dbus.Connect("unix:path=" + sock)
-	if err != nil {
-		t.Fatalf("client connect (handshake/Hello): %v", err)
-	}
 	t.Cleanup(func() { cli.Close() })
-	return &testEnv{g: g, st: st, rt: rt, cli: cli, obj: cli.Object(BusName, Path)}
+	return &testEnv{g: g, st: st, rt: rt, cli: cli, obj: cli.Object(BusName, Path), sock: sock}
 }
 
 func call(t *testing.T, env *testEnv, method string, args ...any) *dbus.Call {
@@ -122,10 +132,58 @@ func call(t *testing.T, env *testEnv, method string, args ...any) *dbus.Call {
 	return call
 }
 
+// asDBusError extracts the D-Bus error err carries. godbus hands out errors
+// that crossed the wire as dbus.Error values and locally made ones as
+// pointers, so both spellings are accepted.
+func asDBusError(err error) (dbus.Error, bool) {
+	var perr *dbus.Error
+	if errors.As(err, &perr) {
+		return *perr, true
+	}
+	var verr dbus.Error
+	if errors.As(err, &verr) {
+		return verr, true
+	}
+	return dbus.Error{}, false
+}
+
+// expectDBusError calls method and requires it to fail with the named
+// D-Bus error whose message contains want.
+func expectDBusError(t *testing.T, env *testEnv, method string, args []any, name, want string) {
+	t.Helper()
+	err := env.obj.Call(method, 0, args...).Err
+	if err == nil {
+		t.Fatalf("%s succeeded, want error %s containing %q", method, name, want)
+	}
+	derr, ok := asDBusError(err)
+	if !ok {
+		t.Fatalf("%s: error %v is %T, want dbus.Error", method, err, err)
+	}
+	if derr.Name != name {
+		t.Errorf("%s: error name = %s, want %s", method, derr.Name, name)
+	}
+	if msg := fmt.Sprint(derr.Body...); !strings.Contains(msg, want) {
+		t.Errorf("%s: error message = %q, want it to contain %q", method, msg, want)
+	}
+}
+
+const errInvalidArgs = "org.freedesktop.DBus.Error.InvalidArgs"
+
+// listJSON calls a method whose single return value is a JSON array and
+// returns the decoded objects.
 func listJSON(t *testing.T, env *testEnv, method string, args ...any) []map[string]any {
 	t.Helper()
 	var arr []string
-	call(t, env, method, args...).Store(&arr)
+	if err := call(t, env, method, args...).Store(&arr); err != nil {
+		t.Fatalf("%s: store reply: %v", method, err)
+	}
+	return decodeJSONList(t, method, arr)
+}
+
+// decodeJSONList decodes the JSON strings a method hands out as an array of
+// objects.
+func decodeJSONList(t *testing.T, method string, arr []string) []map[string]any {
+	t.Helper()
 	out := make([]map[string]any, 0, len(arr))
 	for _, s := range arr {
 		var m map[string]any
@@ -587,4 +645,674 @@ func TestLogsPage(t *testing.T) {
 	if total != 1 {
 		t.Fatalf("Logs search total=%d, want 1", total)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Source validation
+// ---------------------------------------------------------------------------
+
+// validSourcePayload is the AddSource payload every variation starts from.
+func validSourcePayload() map[string]any {
+	return map[string]any{
+		"name":     "primary",
+		"type":     "openai",
+		"base_url": "http://127.0.0.1:9/v1",
+		"api_key":  "sk-upstream-secret",
+		"models":   []any{map[string]any{"alias": "model-a", "upstream": "model-a"}},
+	}
+}
+
+// marshalPayload renders a payload as the JSON string a method takes.
+func marshalPayload(t *testing.T, m map[string]any) string {
+	t.Helper()
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	return string(b)
+}
+
+// listedSource finds the source with the given id in ListSources.
+func listedSource(t *testing.T, env *testEnv, id uint32) map[string]any {
+	t.Helper()
+	for _, s := range listJSON(t, env, "io.kleinia.Sources1.ListSources") {
+		if uint32(s["id"].(float64)) == id {
+			return s
+		}
+	}
+	t.Fatalf("source %d is not listed", id)
+	return nil
+}
+
+func TestAddSourceRejectsInvalidPayloads(t *testing.T) {
+	env := startEnv(t)
+
+	for _, tc := range []struct {
+		name    string
+		change  func(m map[string]any)
+		wantErr string
+	}{
+		{"blank name", func(m map[string]any) { m["name"] = " \t " },
+			"name must not be empty"},
+		{"missing name", func(m map[string]any) { delete(m, "name") },
+			"name must not be empty"},
+		{"unknown type", func(m map[string]any) { m["type"] = "openaix" },
+			`type must be one of openai, openai-responses, anthropic (got "openaix")`},
+		{"missing type", func(m map[string]any) { delete(m, "type") },
+			`type must be one of openai, openai-responses, anthropic (got "")`},
+		{"url without scheme", func(m map[string]any) { m["base_url"] = "127.0.0.1:9/v1" },
+			"base_url must start with http:// or https://"},
+		{"non-http scheme", func(m map[string]any) { m["base_url"] = "ftp://upstream.test/v1" },
+			"base_url must start with http:// or https://"},
+		{"url with userinfo", func(m map[string]any) { m["base_url"] = "https://user:secret@upstream.test/v1" },
+			"base_url must not contain a username or password"},
+		{"url without host", func(m map[string]any) { m["base_url"] = "http:///v1" },
+			"base_url must include a host"},
+		{"empty url", func(m map[string]any) { m["base_url"] = "" },
+			"base_url must not be empty"},
+		{"negative priority", func(m map[string]any) { m["priority"] = -1 },
+			"priority must not be negative (got -1)"},
+		{"negative weight", func(m map[string]any) { m["weight"] = -2 },
+			"weight must not be negative (got -2)"},
+		{"empty model list", func(m map[string]any) { m["models"] = []any{} },
+			"at least one model is required"},
+		{"missing model list", func(m map[string]any) { delete(m, "models") },
+			"at least one model is required"},
+		{"blank alias", func(m map[string]any) {
+			m["models"] = []any{map[string]any{"alias": " ", "upstream": "m"}}
+		}, "model 1: alias must not be empty"},
+		{"blank upstream", func(m map[string]any) {
+			m["models"] = []any{map[string]any{"alias": "a", "upstream": " "}}
+		}, `model "a": upstream model must not be empty`},
+		{"duplicate alias", func(m map[string]any) {
+			m["models"] = []any{
+				map[string]any{"alias": "a", "upstream": "m1"},
+				map[string]any{"alias": " a ", "upstream": "m2"},
+			}
+		}, `model alias "a" is listed twice`},
+		{"priority as text", func(m map[string]any) { m["priority"] = "3" },
+			"priority must be a whole number (got string)"},
+		{"enabled as text", func(m map[string]any) { m["enabled"] = "yes" },
+			"enabled must be true or false (got string)"},
+		{"models as text", func(m map[string]any) { m["models"] = "model-a" },
+			"models must be a list (got string)"},
+		{"alias as number", func(m map[string]any) {
+			m["models"] = []any{map[string]any{"alias": 5, "upstream": "m"}}
+		}, "models.0.alias must be a string (got number)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := validSourcePayload()
+			tc.change(payload)
+			expectDBusError(t, env, "io.kleinia.Sources1.AddSource",
+				[]any{marshalPayload(t, payload)}, errInvalidArgs, tc.wantErr)
+			if srcs := listJSON(t, env, "io.kleinia.Sources1.ListSources"); len(srcs) != 0 {
+				t.Fatalf("a rejected payload was stored: %v", srcs)
+			}
+		})
+	}
+
+	expectDBusError(t, env, "io.kleinia.Sources1.AddSource", []any{"{not json"},
+		errInvalidArgs, "AddSource: bad json")
+}
+
+func TestAddSourceAcceptsValidPayloads(t *testing.T) {
+	env := startEnv(t)
+
+	// Every source type goes through, and so does a keyless upstream.
+	var ids []uint32
+	for i, typ := range sourceTypes {
+		payload := validSourcePayload()
+		payload["name"] = fmt.Sprintf("src-%d", i)
+		payload["type"] = typ
+		payload["api_key"] = ""
+		delete(payload, "priority")
+		delete(payload, "weight")
+		var id uint32
+		call(t, env, "io.kleinia.Sources1.AddSource", marshalPayload(t, payload)).Store(&id)
+		ids = append(ids, id)
+	}
+	// Fields are stored trimmed, and zero priority and weight are valid.
+	payload := validSourcePayload()
+	payload["name"] = "  spaced  "
+	payload["priority"], payload["weight"] = 0, 0
+	payload["models"] = []any{map[string]any{"alias": " model-b ", "upstream": " upstream-b "}}
+	var spaced uint32
+	call(t, env, "io.kleinia.Sources1.AddSource", marshalPayload(t, payload)).Store(&spaced)
+
+	for i, typ := range sourceTypes {
+		s := listedSource(t, env, ids[i])
+		if s["type"] != typ {
+			t.Errorf("source %d: type = %v, want %s", ids[i], s["type"], typ)
+		}
+		if s["has_key"] != false {
+			t.Errorf("source %d: has_key = %v, want false for an empty api_key", ids[i], s["has_key"])
+		}
+	}
+	s := listedSource(t, env, spaced)
+	models, _ := s["models"].([]any)
+	if s["name"] != "spaced" || s["priority"] != float64(0) || s["weight"] != float64(0) {
+		t.Errorf("spaced source fields = %v", s)
+	}
+	if len(models) != 1 || models[0].(map[string]any)["alias"] != "model-b" ||
+		models[0].(map[string]any)["upstream"] != "upstream-b" {
+		t.Errorf("spaced source models = %v", s["models"])
+	}
+}
+
+func TestAddSourceHonoursEnabled(t *testing.T) {
+	env := startEnv(t)
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{"absent means enabled",
+			`{"name":"a","type":"openai","base_url":"http://127.0.0.1:9","models":[{"alias":"m","upstream":"m"}]}`,
+			true},
+		{"explicit true",
+			`{"name":"b","type":"openai","base_url":"http://127.0.0.1:9","models":[{"alias":"m","upstream":"m"}],"enabled":true}`,
+			true},
+		{"explicit false",
+			`{"name":"c","type":"openai","base_url":"http://127.0.0.1:9","models":[{"alias":"m","upstream":"m"}],"enabled":false}`,
+			false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var id uint32
+			call(t, env, "io.kleinia.Sources1.AddSource", tc.payload).Store(&id)
+			if got := listedSource(t, env, id)["enabled"]; got != tc.want {
+				t.Errorf("enabled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUpdateSourceRejectsInvalidPatches(t *testing.T) {
+	env := startEnv(t)
+
+	var id uint32
+	call(t, env, "io.kleinia.Sources1.AddSource", marshalPayload(t, validSourcePayload())).Store(&id)
+
+	for _, tc := range []struct{ name, patch, wantErr string }{
+		{"blank name", `{"name":" "}`, "name must not be empty"},
+		{"unknown type", `{"type":"openai-chat"}`,
+			`type must be one of openai, openai-responses, anthropic (got "openai-chat")`},
+		{"url with userinfo", `{"base_url":"https://ak@upstream.test"}`,
+			"base_url must not contain a username or password"},
+		{"negative priority", `{"priority":-1}`, "priority must not be negative (got -1)"},
+		{"negative weight", `{"weight":-1}`, "weight must not be negative (got -1)"},
+		{"empty model list", `{"models":[]}`, "at least one model is required"},
+		{"duplicate alias", `{"models":[{"alias":"a","upstream":"m1"},{"alias":"a","upstream":"m2"}]}`,
+			`model alias "a" is listed twice`},
+		{"blank upstream", `{"models":[{"alias":"a","upstream":""}]}`,
+			`model "a": upstream model must not be empty`},
+		{"weight as text", `{"weight":"1"}`, "weight must be a whole number (got string)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expectDBusError(t, env, "io.kleinia.Sources1.UpdateSource",
+				[]any{id, tc.patch}, errInvalidArgs, tc.wantErr)
+		})
+	}
+	expectDBusError(t, env, "io.kleinia.Sources1.UpdateSource", []any{id, "{not json"},
+		errInvalidArgs, "UpdateSource: bad json")
+	expectDBusError(t, env, "io.kleinia.Sources1.UpdateSource", []any{uint32(9999), `{"name":"x"}`},
+		errInvalidArgs, "UpdateSource: no source 9999")
+
+	// None of the rejected patches changed the source.
+	s := listedSource(t, env, id)
+	models, _ := s["models"].([]any)
+	if s["name"] != "primary" || s["type"] != "openai" || s["base_url"] != "http://127.0.0.1:9/v1" ||
+		s["priority"] != float64(0) || s["weight"] != float64(0) || len(models) != 1 {
+		t.Errorf("a rejected patch changed the source: %v", s)
+	}
+
+	// The record is checked as it will be stored, so a patch that leaves a
+	// field alone still needs that field to be valid: this source's type is
+	// not, and even an unrelated change is refused until it is fixed.
+	broken, err := env.st.AddSource(store.Source{Name: "broken", Type: "openai-chat",
+		BaseURL: "http://127.0.0.1:9/v1", Enabled: true},
+		[]store.ModelMapping{{Alias: "m", UpstreamModel: "m"}})
+	if err != nil {
+		t.Fatalf("store broken source: %v", err)
+	}
+	expectDBusError(t, env, "io.kleinia.Sources1.UpdateSource",
+		[]any{uint32(broken), `{"enabled":false}`}, errInvalidArgs,
+		`type must be one of openai, openai-responses, anthropic (got "openai-chat")`)
+	call(t, env, "io.kleinia.Sources1.UpdateSource", uint32(broken), `{"enabled":false,"type":"anthropic"}`)
+	if s := listedSource(t, env, uint32(broken)); s["type"] != "anthropic" || s["enabled"] != false {
+		t.Errorf("broken source after the fixing patch = %v", s)
+	}
+
+	// A valid patch applies: values are stored trimmed and api_key "" clears
+	// the stored key.
+	call(t, env, "io.kleinia.Sources1.UpdateSource", id,
+		`{"name":" renamed ","priority":7,"weight":0,"enabled":false,"api_key":""}`)
+	s = listedSource(t, env, id)
+	if s["name"] != "renamed" || s["priority"] != float64(7) || s["weight"] != float64(0) ||
+		s["enabled"] != false || s["has_key"] != false {
+		t.Errorf("source after a valid patch = %v", s)
+	}
+}
+
+func TestSetPriorityAndWeightRejectNegatives(t *testing.T) {
+	env := startEnv(t)
+
+	var id uint32
+	call(t, env, "io.kleinia.Sources1.AddSource", marshalPayload(t, validSourcePayload())).Store(&id)
+
+	expectDBusError(t, env, "io.kleinia.Sources1.SetPriority", []any{id, int32(-1)},
+		errInvalidArgs, "priority must not be negative (got -1)")
+	expectDBusError(t, env, "io.kleinia.Sources1.SetWeight", []any{id, int32(-5)},
+		errInvalidArgs, "weight must not be negative (got -5)")
+	expectDBusError(t, env, "io.kleinia.Sources1.SetPriority", []any{uint32(9999), int32(1)},
+		errInvalidArgs, "SetPriority: no source 9999")
+	if s := listedSource(t, env, id); s["priority"] != float64(0) || s["weight"] != float64(0) {
+		t.Errorf("a rejected value was stored: %v", s)
+	}
+
+	call(t, env, "io.kleinia.Sources1.SetPriority", id, int32(4))
+	call(t, env, "io.kleinia.Sources1.SetWeight", id, int32(0))
+	if s := listedSource(t, env, id); s["priority"] != float64(4) || s["weight"] != float64(0) {
+		t.Errorf("priority/weight after SetPriority/SetWeight = %v", s)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Key validation
+// ---------------------------------------------------------------------------
+
+func TestIssueKeyRejectsInvalidLimits(t *testing.T) {
+	env := startEnv(t)
+
+	for _, tc := range []struct{ name, app, limits, wantErr string }{
+		{"blank name", "  ", "", "name must not be empty"},
+		{"empty models entry", "app", `{"models":"a,,b"}`, `models has an empty entry (got "a,,b")`},
+		{"duplicate model", "app", `{"models":"a,b,a"}`, `models lists "a" twice`},
+		{"star next to aliases", "app", `{"models":"*,a"}`,
+			`models cannot combine "*" with named aliases (got "*,a")`},
+		{"negative rpm", "app", `{"rpm":-1}`, "rpm must not be negative (got -1)"},
+		{"negative tpm", "app", `{"tpm":-5}`, "tpm must not be negative (got -5)"},
+		{"negative daily tokens", "app", `{"daily_tokens":-1}`,
+			"daily_tokens must not be negative (got -1)"},
+		{"rpm as text", "app", `{"rpm":"10"}`, "rpm must be a whole number (got string)"},
+		{"limits not json", "app", "{nope", "IssueKey: bad json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expectDBusError(t, env, "io.kleinia.Keys1.IssueKey",
+				[]any{tc.app, tc.limits}, errInvalidArgs, tc.wantErr)
+		})
+	}
+	if keys := listJSON(t, env, "io.kleinia.Keys1.ListKeys"); len(keys) != 0 {
+		t.Fatalf("a rejected key was created: %v", keys)
+	}
+}
+
+func TestIssueKeyNormalisesLimits(t *testing.T) {
+	env := startEnv(t)
+
+	var (
+		secret string
+		kid    uint32
+	)
+	call(t, env, "io.kleinia.Keys1.IssueKey", "  app1  ",
+		`{"models":" a , b ","rpm":0,"tpm":0,"daily_tokens":0,"aid":"  agent-1  "}`).Store(&secret, &kid)
+	k := listJSON(t, env, "io.kleinia.Keys1.ListKeys")[0]
+	if k["name"] != "app1" || k["models"] != "a,b" || k["aid"] != "agent-1" {
+		t.Errorf("key fields = %v", k)
+	}
+	// 0 is unlimited and is stored as such (null on the wire).
+	for _, lim := range []string{"rpm", "tpm", "daily_tokens"} {
+		if v, present := k[lim]; !present || v != nil {
+			t.Errorf("%s = %v, want null (unlimited)", lim, v)
+		}
+	}
+}
+
+func TestIssueKeyRefusesBoundAID(t *testing.T) {
+	env := startEnv(t)
+
+	var (
+		secret string
+		kid    uint32
+	)
+	call(t, env, "io.kleinia.Keys1.IssueKey", "app1", `{"aid":"agent-1"}`).Store(&secret, &kid)
+	call(t, env, "io.kleinia.Keys1.IssueKey", "app2", `{"aid":"agent-2"}`).Store(&secret, &kid)
+
+	// An identity is bound to one key, whichever way the binding is asked
+	// for; the refused call leaves nothing behind.
+	expectDBusError(t, env, "io.kleinia.Keys1.IssueKey", []any{"app3", `{"aid":" agent-1 "}`},
+		errInvalidArgs, `aid "agent-1" is already bound to key "app1"`)
+	expectDBusError(t, env, "io.kleinia.Keys1.UpdateKey", []any{"app2", `{"aid":"agent-1"}`},
+		errInvalidArgs, `aid "agent-1" is already bound to key "app1"`)
+	keys := listJSON(t, env, "io.kleinia.Keys1.ListKeys")
+	if len(keys) != 2 || keys[0]["name"] != "app1" || keys[1]["name"] != "app2" {
+		t.Fatalf("keys after refused bindings = %v", keys)
+	}
+
+	// Naming the aid the key already holds is not a conflict.
+	call(t, env, "io.kleinia.Keys1.UpdateKey", "app1", `{"aid":"agent-1"}`)
+
+	// Detaching an identity frees it for the next key; aid is trimmed.
+	call(t, env, "io.kleinia.Keys1.UpdateKey", "app1", `{"aid":""}`)
+	call(t, env, "io.kleinia.Keys1.IssueKey", "app3", `{"aid":" agent-1 "}`).Store(&secret, &kid)
+	keys = listJSON(t, env, "io.kleinia.Keys1.ListKeys")
+	if len(keys) != 3 || keys[0]["aid"] != "" || keys[1]["aid"] != "agent-2" ||
+		keys[2]["name"] != "app3" || keys[2]["aid"] != "agent-1" {
+		t.Errorf("aids after detach and re-bind = %v", keys)
+	}
+}
+
+func TestUpdateKeyRejectsInvalidPatches(t *testing.T) {
+	env := startEnv(t)
+
+	var (
+		secret string
+		kid    uint32
+	)
+	call(t, env, "io.kleinia.Keys1.IssueKey", "app1", `{"models":"m1","rpm":10}`).Store(&secret, &kid)
+	call(t, env, "io.kleinia.Keys1.IssueKey", "app2", `{"aid":"agent-2"}`).Store(&secret, &kid)
+
+	for _, tc := range []struct{ name, patch, wantErr string }{
+		{"empty models entry", `{"models":"m1,,"}`, "models has an empty entry"},
+		{"duplicate model", `{"models":"m1,m2,m1"}`, `models lists "m1" twice`},
+		{"negative tpm", `{"tpm":-1}`, "tpm must not be negative (got -1)"},
+		{"negative daily tokens", `{"daily_tokens":-100}`,
+			"daily_tokens must not be negative (got -100)"},
+		{"rpm as text", `{"rpm":"1"}`, "rpm must be a whole number (got string)"},
+		{"aid held by another key", `{"aid":"agent-2"}`,
+			`aid "agent-2" is already bound to key "app2"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expectDBusError(t, env, "io.kleinia.Keys1.UpdateKey",
+				[]any{"app1", tc.patch}, errInvalidArgs, tc.wantErr)
+		})
+	}
+	// None of the rejected patches was applied.
+	if k := listJSON(t, env, "io.kleinia.Keys1.ListKeys")[0]; k["models"] != "m1" ||
+		k["rpm"] != float64(10) || k["tpm"] != nil || k["aid"] != "" {
+		t.Errorf("a rejected patch changed the key: %v", k)
+	}
+
+	// A valid patch normalises what it sets, and 0 still clears a limit.
+	call(t, env, "io.kleinia.Keys1.UpdateKey", "app1", `{"models":" m1 , m2 ","rpm":0,"aid":" agent-1 "}`)
+	k := listJSON(t, env, "io.kleinia.Keys1.ListKeys")[0]
+	if k["models"] != "m1,m2" || k["rpm"] != nil || k["aid"] != "agent-1" {
+		t.Errorf("key after a valid patch = %v", k)
+	}
+
+	// An unknown key is an error, even for a patch with nothing to change.
+	expectDBusError(t, env, "io.kleinia.Keys1.UpdateKey", []any{"nope", `{}`},
+		"org.freedesktop.DBus.Error.Failed", `update key "nope"`)
+}
+
+// ---------------------------------------------------------------------------
+// Health, gating, transport and introspection contracts
+// ---------------------------------------------------------------------------
+
+func TestSourceHealthReportsCooldown(t *testing.T) {
+	env := startEnv(t)
+
+	var id uint32
+	call(t, env, "io.kleinia.Sources1.AddSource", marshalPayload(t, validSourcePayload())).Store(&id)
+	health := func() map[string]any {
+		t.Helper()
+		return listedSource(t, env, id)["health"].(map[string]any)
+	}
+
+	// Healthy: no failures and no cooldown.
+	if h := health(); h["state"] != "ok" || h["fails"] != float64(0) || h["cooling_until"] != "" {
+		t.Errorf("healthy source reports %v", h)
+	}
+
+	// Failures below the cooldown threshold are counted and nothing else.
+	env.rt.ReportFailure(int64(id))
+	env.rt.ReportFailure(int64(id))
+	if h := health(); h["state"] != "ok" || h["fails"] != float64(2) || h["cooling_until"] != "" {
+		t.Errorf("source with two failures reports %v", h)
+	}
+
+	// The third failure starts the router's cooldown; its expiry is handed
+	// out as RFC3339.
+	env.rt.ReportFailure(int64(id))
+	h := health()
+	if h["state"] != "cooling" || h["fails"] != float64(3) {
+		t.Fatalf("cooling source reports %v", h)
+	}
+	until, err := time.Parse(time.RFC3339, h["cooling_until"].(string))
+	if err != nil {
+		t.Fatalf("cooling_until = %v, want RFC3339: %v", h["cooling_until"], err)
+	}
+	// The router cools a source down for 60 seconds; formatting drops the
+	// fraction of a second.
+	if left := time.Until(until); left < 58*time.Second || left > 61*time.Second {
+		t.Errorf("cooling_until is %v away, want about 60s", left)
+	}
+
+	// A disabled source is reported as such, without cooldown or failures.
+	call(t, env, "io.kleinia.Sources1.UpdateSource", id, `{"enabled":false}`)
+	if h := health(); h["state"] != "disabled" || h["cooling_until"] != "" || h["fails"] != float64(0) {
+		t.Errorf("disabled source reports %v", h)
+	}
+}
+
+func TestPolkitActions(t *testing.T) {
+	// The polkit action a system-bus caller needs for every method of the
+	// management interfaces. "" marks a method that neither changes state
+	// nor spends upstream quota. TestSource sends a real request with the
+	// stored upstream key and therefore needs ActionManage.
+	want := map[string]string{
+		"io.kleinia.Sources1.ListSources":  "",
+		"io.kleinia.Sources1.AddSource":    ActionManage,
+		"io.kleinia.Sources1.UpdateSource": ActionManage,
+		"io.kleinia.Sources1.RemoveSource": ActionManage,
+		"io.kleinia.Sources1.SetPriority":  ActionManage,
+		"io.kleinia.Sources1.SetWeight":    ActionManage,
+		"io.kleinia.Sources1.TestSource":   ActionManage,
+
+		"io.kleinia.Keys1.ListKeys":   "",
+		"io.kleinia.Keys1.IssueKey":   ActionGrant,
+		"io.kleinia.Keys1.UpdateKey":  ActionManage,
+		"io.kleinia.Keys1.SuspendKey": ActionManage,
+		"io.kleinia.Keys1.ResumeKey":  ActionManage,
+		"io.kleinia.Keys1.RevokeKey":  ActionManage,
+
+		"io.kleinia.Models1.ListPrices":  "",
+		"io.kleinia.Models1.SetPrice":    ActionManage,
+		"io.kleinia.Models1.RemovePrice": ActionManage,
+
+		"io.kleinia.Usage1.Summary":    "",
+		"io.kleinia.Usage1.Histogram":  "",
+		"io.kleinia.Usage1.Stats":      "",
+		"io.kleinia.Usage1.Recent":     "",
+		"io.kleinia.Usage1.Logs":       "",
+		"io.kleinia.Usage1.KeyWindows": "",
+	}
+	got := map[string]string{}
+	for iface, ie := range newDispatchTree()[Path] {
+		if !strings.HasPrefix(iface, "io.kleinia.") {
+			continue
+		}
+		for member, e := range ie.methods {
+			got[iface+"."+member] = e.action
+		}
+	}
+	if !reflect.DeepEqual(want, got) {
+		t.Fatalf("polkit actions differ from the declared surface:\n want %v\n got %v", want, got)
+	}
+}
+
+// callMessage builds the method-call message invoke dispatches, as it
+// arrives from a bus client that owns the unique name :1.0.
+func callMessage(member string, body ...any) *dbus.Message {
+	return &dbus.Message{
+		Type: dbus.TypeMethodCall,
+		Headers: map[dbus.HeaderField]dbus.Variant{
+			dbus.FieldPath:      dbus.MakeVariant(Path),
+			dbus.FieldInterface: dbus.MakeVariant(ifaceSources),
+			dbus.FieldMember:    dbus.MakeVariant(member),
+			dbus.FieldSender:    dbus.MakeVariant(":1.0"),
+		},
+		Body: body,
+	}
+}
+
+func TestP2PSocketIsOwnerOnly(t *testing.T) {
+	// Pin the umask so the test does not depend on the environment's.
+	prev := syscall.Umask(0o022)
+	t.Cleanup(func() { syscall.Umask(prev) })
+
+	env := startEnv(t)
+
+	fi, err := os.Stat(env.sock)
+	if err != nil {
+		t.Fatalf("stat socket: %v", err)
+	}
+	if got := fi.Mode().Perm(); got != 0o600 {
+		t.Errorf("socket mode = %o, want 600", got)
+	}
+	// The mask narrowed for the bind is restored once the listener is up.
+	if got := syscall.Umask(0o022); got != 0o022 {
+		t.Errorf("process umask after the p2p start = %o, want 022", got)
+	}
+	// startEnv's client connected through the owner-only socket.
+	if env.cli == nil {
+		t.Fatal("client did not connect")
+	}
+}
+
+func TestIntrospectionMatchesDispatch(t *testing.T) {
+	type xmlArg struct {
+		Type      string `xml:"type,attr"`
+		Direction string `xml:"direction,attr"`
+	}
+	var node struct {
+		Interface []struct {
+			Name   string `xml:"name,attr"`
+			Method []struct {
+				Name string   `xml:"name,attr"`
+				Arg  []xmlArg `xml:"arg"`
+			} `xml:"method"`
+		} `xml:"interface"`
+	}
+	for path, ifaces := range newDispatchTree() {
+		for name, ie := range ifaces {
+			node.Interface = nil
+			if err := xml.Unmarshal([]byte("<node>"+ie.xml+"</node>"), &node); err != nil {
+				t.Fatalf("%s %s: introspection XML: %v", path, name, err)
+			}
+			var found bool
+			for _, xi := range node.Interface {
+				if xi.Name != name {
+					continue
+				}
+				found = true
+				documented := map[string]int{}
+				for _, m := range xi.Method {
+					nArgs := 0
+					for _, a := range m.Arg {
+						if a.Direction == "in" {
+							nArgs++
+						}
+					}
+					documented[m.Name] = nArgs
+				}
+				if !reflect.DeepEqual(documented, methodArities(ie)) {
+					t.Errorf("%s %s: introspection documents %v, dispatch expects %v",
+						path, name, documented, methodArities(ie))
+				}
+			}
+			if !found {
+				t.Errorf("%s: dispatch has interface %s, its XML does not", path, name)
+			}
+		}
+	}
+}
+
+// methodArities lists a dispatched interface's methods with the number of
+// arguments each expects.
+func methodArities(ie *ifaceEntry) map[string]int {
+	out := make(map[string]int, len(ie.methods))
+	for member, e := range ie.methods {
+		out[member] = e.nArgs
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Usage rows
+// ---------------------------------------------------------------------------
+
+func TestUsageRowsCarryEstimated(t *testing.T) {
+	// usageToJSON decides the wire shape; it passes the flag through for
+	// both values.
+	for _, estimated := range []bool{false, true} {
+		b, err := json.Marshal(usageToJSON(store.UsageRow{Estimated: estimated}))
+		if err != nil {
+			t.Fatalf("marshal usage row: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatalf("usage row json %s: %v", b, err)
+		}
+		if got, ok := m["estimated"].(bool); !ok || got != estimated {
+			t.Errorf("estimated = %v, want %v (row %s)", m["estimated"], estimated, b)
+		}
+	}
+
+	// Both methods that hand out rows render exactly what the store returns.
+	// Logs replies with the rows and the total, so it is read directly.
+	env := startEnv(t)
+	row := store.UsageRow{TS: time.Now().UTC().Format(time.RFC3339Nano), KeyName: "app1",
+		ModelAlias: "model-a", In: 10, Out: 5, Status: 200, Estimated: true}
+	if err := env.st.InsertUsage(row); err != nil {
+		t.Fatalf("InsertUsage: %v", err)
+	}
+	stored, err := env.st.RecentUsage(1)
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("RecentUsage: rows %d, err %v", len(stored), err)
+	}
+	var (
+		logged []string
+		total  uint32
+	)
+	call(t, env, "io.kleinia.Usage1.Logs", "2000-01-01T00:00:00Z", uint32(0), uint32(10), "").
+		Store(&logged, &total)
+	for method, rows := range map[string][]map[string]any{
+		"Recent": listJSON(t, env, "io.kleinia.Usage1.Recent", uint32(10)),
+		"Logs":   decodeJSONList(t, "Logs", logged),
+	} {
+		if len(rows) != 1 {
+			t.Fatalf("%s: got %d rows, want 1", method, len(rows))
+		}
+		if got, ok := rows[0]["estimated"].(bool); !ok || got != stored[0].Estimated {
+			t.Errorf("%s: estimated = %v, want %v as stored", method, rows[0]["estimated"], stored[0].Estimated)
+		}
+	}
+}
+
+func TestKeyWindowsLimitsFollowTheBinding(t *testing.T) {
+	env := startEnv(t)
+
+	var (
+		secret string
+		kid    uint32
+		raw    string
+	)
+	call(t, env, "io.kleinia.Keys1.IssueKey", "app1", `{"rpm":10}`).Store(&secret, &kid)
+	call(t, env, "io.kleinia.Usage1.KeyWindows", "aid:agent-1").Store(&raw)
+	if want := `"limits":{"rpm":null,"tpm":null,"daily_tokens":null}`; !strings.Contains(raw, want) {
+		t.Errorf("unbound aid reports %s, want %s", raw, want)
+	}
+
+	// A revoked key keeps its identity bound, so the identity still shows
+	// the key's limits.
+	call(t, env, "io.kleinia.Keys1.UpdateKey", "app1", `{"aid":"agent-1"}`)
+	call(t, env, "io.kleinia.Keys1.RevokeKey", "app1")
+	call(t, env, "io.kleinia.Usage1.KeyWindows", "aid:agent-1").Store(&raw)
+	if want := `"limits":{"rpm":10,"tpm":null,"daily_tokens":null}`; !strings.Contains(raw, want) {
+		t.Errorf("aid of a revoked key reports %s, want %s", raw, want)
+	}
+
+	expectDBusError(t, env, "io.kleinia.Usage1.KeyWindows", []any{"key:nope"},
+		errInvalidArgs, `KeyWindows: no key "nope"`)
 }

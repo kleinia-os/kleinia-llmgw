@@ -1,22 +1,26 @@
 // Package ir defines llmgw's canonical intermediate representation (IR) for
 // chat-family LLM requests and responses.
 //
-// Every wire format (OpenAI Chat Completions, OpenAI Responses, Anthropic
-// Messages, Gemini) converts to/from this IR, so N formats need 2N codecs
-// instead of N² pairwise converters.
+// A request crosses the IR only when the client protocol differs from the
+// upstream protocol (OpenAI Chat Completions, OpenAI Responses, Anthropic
+// Messages in any pairing). A request whose client protocol matches the
+// upstream protocol is forwarded as-is, so the IR has to carry exactly what
+// cross-protocol translation can express. Content the IR cannot express is
+// rejected before routing for cross-protocol requests rather than being
+// dropped silently.
 //
 // Design rules:
-//   - The IR is lossy-minimal: it must express everything the three G0 client
-//     formats and two G0 upstream formats can express, nothing more.
-//   - Tool-call arguments stay as raw JSON strings (ToolArgsJSON) so we never
-//     re-serialize user JSON and break byte-for-byte fidelity.
-//   - Unknown client fields are preserved in Request.Raw for upstream
-//     pass-through when the target format matches the source format.
+//   - Tool-call arguments stay raw JSON strings (ToolArgsJSON) so user JSON is
+//     never re-serialized.
+//   - Every optional field has an "unset" spelling (nil pointer, empty
+//     string, 0) so codecs can distinguish "client said 0.7" from "client
+//     said nothing".
 package ir
 
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // Role is a normalized message role.
@@ -36,19 +40,22 @@ const (
 type PartType string
 
 const (
-	PartText       PartType = "text"
-	PartThinking   PartType = "thinking" // reasoning content (reasoning_content on openai-compatible upstreams, anthropic thinking, responses reasoning summary)
-	PartImage      PartType = "image"
-	PartToolUse    PartType = "tool_use"    // assistant-side tool call
-	PartToolResult PartType = "tool_result" // tool-side result, carried by RoleTool messages
+	PartText     PartType = "text"
+	PartThinking PartType = "thinking" // reasoning content (reasoning_content / reasoning on openai-compatible upstreams, anthropic thinking, responses reasoning summary)
+	PartRefusal  PartType = "refusal"  // a model refusal; Text carries the refusal text
+	PartImage    PartType = "image"
+	PartToolUse  PartType = "tool_use" // assistant-side tool call
+	// PartToolResult is a tool-side result, carried by RoleTool messages.
+	PartToolResult PartType = "tool_result"
 )
 
 // Part is one content block of a message.
 type Part struct {
 	Type PartType `json:"type"`
 
-	// Text carries PartText, PartThinking content, the partial JSON argument
-	// fragment for EvToolDelta streaming, and plain-text tool output.
+	// Text carries PartText, PartThinking and PartRefusal content, the
+	// partial JSON argument fragment for EvToolDelta streaming, and
+	// plain-text tool output.
 	Text string `json:"text,omitempty"`
 
 	// ImageURL is an http(s) URL or a data: URL (base64 inline image).
@@ -76,10 +83,13 @@ type Message struct {
 
 // Tool is a function tool definition.
 type Tool struct {
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
+	Name        string
+	Description string
 	// ParametersJSON is a JSON Schema object ({"type":"object",...}).
-	ParametersJSON json.RawMessage `json:"parameters,omitempty"`
+	ParametersJSON json.RawMessage
+	// Strict requests schema-constrained arguments (OpenAI Structured Outputs
+	// tool calling); nil = the client did not specify it.
+	Strict *bool
 }
 
 // ToolChoiceType enumerates tool selection modes.
@@ -94,49 +104,94 @@ const (
 
 // ToolChoice selects tool behavior for a request.
 type ToolChoice struct {
-	Type ToolChoiceType `json:"type"`
-	Name string         `json:"name,omitempty"` // only for ToolChoiceNamed
+	Type ToolChoiceType
+	Name string // only for ToolChoiceNamed
 }
 
-// ResponseFormat requests structured output ("json_object" today).
+// ResponseFormat requests structured output. Type is "json_object" or
+// "json_schema"; Name, Strict and Schema only apply to "json_schema".
 type ResponseFormat struct {
-	Type string `json:"type"`
+	Type   string
+	Name   string
+	Strict *bool
+	Schema json.RawMessage
 }
 
 // Sampling holds generation parameters. Nil pointers mean "unset" so codecs
 // can distinguish "client said 0.7" from "client said nothing".
 type Sampling struct {
-	MaxTokens   int64    `json:"max_tokens,omitempty"` // 0 = unset
-	Temperature *float64 `json:"temperature,omitempty"`
-	TopP        *float64 `json:"top_p,omitempty"`
-	TopK        *int64   `json:"top_k,omitempty"`
-	Stop        []string `json:"stop,omitempty"`
-	Seed        *int64   `json:"seed,omitempty"`
+	MaxTokens   int64 // 0 = unset
+	Temperature *float64
+	TopP        *float64
+	TopK        *int64
+	Stop        []string
+	Seed        *int64
+	// ReasoningEffort is the vendor-neutral spelling of OpenAI's
+	// reasoning_effort / Responses reasoning.effort hint ("" = unset).
+	ReasoningEffort string
 }
 
 // Request is a normalized LLM call.
 type Request struct {
 	// Model is the client-supplied alias, exactly as received. The router —
 	// never a codec — resolves it to a concrete upstream model.
-	Model    string    `json:"model"`
-	Messages []Message `json:"messages"`
+	Model    string
+	Messages []Message
 
-	Tools      []Tool      `json:"tools,omitempty"`
-	ToolChoice *ToolChoice `json:"tool_choice,omitempty"`
+	Tools      []Tool
+	ToolChoice *ToolChoice
 
-	ResponseFormat *ResponseFormat `json:"response_format,omitempty"`
-	Sampling       Sampling        `json:"sampling"`
-	Stream         bool            `json:"stream,omitempty"`
+	ResponseFormat *ResponseFormat
+	Sampling       Sampling
+	Stream         bool
 
-	// Session is the stickiness hint for routing (x-kln-session header or a
-	// synthesized hash). Empty means no affinity requested.
-	Session string `json:"session,omitempty"`
+	// N is the number of choices requested (0 and 1 both mean one).
+	N int
+	// Logprobs is true when the client asked for token log probabilities.
+	Logprobs bool
+	// IncludeUsage is true when a streaming client asked for a usage chunk
+	// (OpenAI stream_options.include_usage).
+	IncludeUsage bool
 
-	// Raw preserves unknown client fields as raw JSON, keyed by field name.
-	// Codecs copy a field into Raw only when it is well-formed JSON they do
-	// not understand; the server may pass matching fields through when client
-	// and upstream formats are identical.
-	Raw map[string]json.RawMessage `json:"raw,omitempty"`
+	// Unsupported lists request features the IR cannot express (non-function
+	// tools, audio or file content, n > 1, logprobs, ...). Same-protocol
+	// forwarding carries them untouched; cross-protocol translation refuses
+	// them through UnsupportedErr instead of dropping them silently.
+	Unsupported []string
+}
+
+// UnsupportedErr reports the features listed in Unsupported as the reason a
+// request cannot be translated to the named protocol; nil when the request
+// translates cleanly.
+func (r *Request) UnsupportedErr(proto string) error {
+	if len(r.Unsupported) == 0 {
+		return nil
+	}
+	return fmt.Errorf("cannot translate to the %s protocol: unsupported %s", proto, strings.Join(r.Unsupported, ", "))
+}
+
+// Text concatenates every natural-language string of the request: text,
+// thinking, refusal and tool-output parts plus tool names, descriptions and
+// schemas. Image payloads are base64 and are left out. It is the basis for
+// the token estimate a quota check makes before the upstream reports real
+// numbers.
+func (r *Request) Text() string {
+	var b strings.Builder
+	for _, m := range r.Messages {
+		for _, p := range m.Content {
+			b.WriteString(p.Text)
+			b.WriteByte('\n')
+		}
+	}
+	for _, t := range r.Tools {
+		b.WriteString(t.Name)
+		b.WriteByte('\n')
+		b.WriteString(t.Description)
+		b.WriteByte('\n')
+		b.Write(t.ParametersJSON)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // FirstUserText returns the first user text part (best-effort logging helper).
@@ -180,22 +235,13 @@ type Usage struct {
 // carve-outs, not additive).
 func (u Usage) Total() int64 { return u.InputTokens + u.OutputTokens }
 
-// Add merges two Usage records (streaming accumulation across chunks).
-func (u *Usage) Add(o Usage) {
-	u.InputTokens += o.InputTokens
-	u.OutputTokens += o.OutputTokens
-	u.CacheReadTokens += o.CacheReadTokens
-	u.CacheWriteTokens += o.CacheWriteTokens
-	u.ReasoningTokens += o.ReasoningTokens
-}
-
 // Response is a complete (non-streaming) normalized result.
 type Response struct {
 	// Model is the upstream model that actually served the call.
-	Model        string `json:"model"`
-	Content      []Part `json:"content"`
-	FinishReason Finish `json:"finish_reason"`
-	Usage        Usage  `json:"usage"`
+	Model        string
+	Content      []Part
+	FinishReason Finish
+	Usage        Usage
 }
 
 // StreamKind discriminates IR stream events.
@@ -208,16 +254,19 @@ const (
 	EvTextDelta StreamKind = "text_delta"
 	// EvThinkingDelta appends reasoning text (Text).
 	EvThinkingDelta StreamKind = "thinking_delta"
+	// EvRefusalDelta appends refusal text (Text).
+	EvRefusalDelta StreamKind = "refusal_delta"
 	// EvToolStart opens a tool call (ToolID, ToolName).
 	EvToolStart StreamKind = "tool_start"
 	// EvToolDelta appends a partial JSON argument fragment (ToolID, Text).
 	EvToolDelta StreamKind = "tool_delta"
 	// EvToolEnd closes a tool call (ToolID). Arguments are final at this point.
 	EvToolEnd StreamKind = "tool_end"
-	// EvFinish reports the stop reason (Finish). Exactly one per stream.
+	// EvFinish reports the stop reason (Finish). Exactly one per complete stream.
 	EvFinish StreamKind = "finish"
-	// EvUsage carries the authoritative final usage. Emitted once, before or
-	// at EvFinish; codecs must tolerate absence (estimate fallback upstream).
+	// EvUsage carries usage as reported so far. Upstreams that report
+	// cumulative usage on every chunk produce one EvUsage per chunk; the
+	// last one before the stream ends is authoritative.
 	EvUsage StreamKind = "usage"
 	// EvError aborts the stream. Nothing valid follows.
 	EvError StreamKind = "error"
@@ -237,7 +286,6 @@ type StreamEvent struct {
 	// Error fields (EvError).
 	ErrCode    string `json:"err_code,omitempty"`
 	ErrMsg     string `json:"err_msg,omitempty"`
-	Retryable  bool   `json:"retryable,omitempty"`
 	HTTPStatus int    `json:"http_status,omitempty"`
 }
 
@@ -246,16 +294,18 @@ type StreamEvent struct {
 // it back into the client's native error envelope.
 type UpstreamError struct {
 	// Status is the upstream HTTP status; 0 for transport-level failures.
-	Status int `json:"status"`
+	Status int
 	// Kind is one of: invalid_key, rate_limited, quota, context_length,
 	// not_found, upstream_error, network.
-	Kind      string `json:"kind"`
-	Message   string `json:"message"`
-	Retryable bool   `json:"retryable"`
+	Kind    string
+	Message string
+	// RetryAfterSec is the upstream's Retry-After hint for rate limiting
+	// (0 = none given).
+	RetryAfterSec int
 }
 
 func (e *UpstreamError) Error() string {
-	return fmt.Sprintf("upstream %s: %s (status %d, retryable=%v)", e.Kind, e.Message, e.Status, e.Retryable)
+	return "upstream " + e.Kind + ": " + e.Message
 }
 
 // Common UpstreamError kinds.

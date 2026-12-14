@@ -2,39 +2,41 @@ package openairesponses
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"kleinia.io/llmgw/internal/ir"
 )
 
 // UpstreamStreamParser converts a Responses named-event SSE stream into IR
-// stream events. Feed it one raw line at a time (as read from the socket,
-// with or without trailing newline): "event: <name>" lines, "data: {json}"
-// payloads, blank separators, ": keep-alive" comments and the "data: [DONE]"
-// sentinel.
+// stream events, one complete upstream event at a time; the caller does the
+// SSE framing and hands over each event's name and data.
 //
 // Event mapping (everything else — *.done, content_part.*, in_progress,
 // annotation events — is close-out framing with no IR spelling and ignored):
 //
-//	response.created                        → EvStart(model)
-//	response.reasoning_summary_text.delta   → EvThinkingDelta
-//	response.output_text.delta              → EvTextDelta
+//	response.created                          → EvStart(model)
+//	response.reasoning_summary_text.delta     → EvThinkingDelta
+//	response.output_text.delta                → EvTextDelta
+//	response.refusal.delta                    → EvRefusalDelta
 //	response.output_item.added (function_call) → EvToolStart
-//	response.function_call_arguments.delta  → EvToolDelta
-//	response.function_call_arguments.done   → EvToolEnd
-//	response.completed                      → EvUsage + EvFinish
-//	response.incomplete                     → EvUsage + EvFinish(length|content_filter)
-//	response.failed / response.error        → EvError
+//	response.function_call_arguments.delta    → EvToolDelta
+//	response.function_call_arguments.done     → EvToolEnd
+//	response.completed                        → EvUsage + EvFinish
+//	response.incomplete                       → EvUsage + EvFinish(length|content_filter)
+//	response.failed / response.error / error  → EvError
+//	[DONE]                                    → closes open tool calls, no event of its own
+//
+// An event also fails the stream when it carries an error object (a top-level
+// "error" member or a response.error) or when its data is not a JSON object;
+// both yield EvError. A failing event and a terminal event both make Finished
+// report true, and everything that arrives afterwards is ignored.
 //
 // Tool events address items by item_id — the item's id (fc_...), not the
 // call_id — so the parser keeps an item-id → call_id table from each
 // output_item.added. Tool calls still open when a terminal event arrives are
-// closed first (IR contract: EvToolEnd precedes EvUsage/EvFinish). Malformed
-// data frames are skipped rather than fatal; everything after a terminal
-// event is ignored.
+// closed first (IR contract: EvToolEnd precedes EvUsage/EvFinish).
 type UpstreamStreamParser struct {
-	eventName string // pending "event:" line, used when data lacks "type"
-
 	started bool
 	done    bool
 	sawTool bool
@@ -54,33 +56,40 @@ func NewUpstreamStreamParser() *UpstreamStreamParser {
 	}
 }
 
-// Line consumes one raw SSE line and returns the IR events it produced
-// (0..n). It never fails: unparseable frames are skipped so the rest of the
-// stream usually still parses.
-func (p *UpstreamStreamParser) Line(line string) ([]ir.StreamEvent, error) {
+// Event consumes one complete upstream SSE event: name is the event: field
+// ("" when absent) and data the concatenation of the event's data: lines
+// joined with "\n". An event without data is ignored.
+//
+// A payload that is not a JSON object is returned as the error result (the
+// parser is finished afterwards): such bytes are not something a client
+// could read, so the server ends the stream with an error event of its own
+// instead of forwarding them. Failures the upstream reports through
+// well-formed events are delivered in-band as a single EvError.
+func (p *UpstreamStreamParser) Event(name, data string) ([]ir.StreamEvent, error) {
 	if p.done {
 		return nil, nil
 	}
-	l := strings.TrimSpace(line)
-	switch {
-	case l == "", strings.HasPrefix(l, ":"): // separator or keep-alive comment
+	payload := strings.TrimSpace(data)
+	if payload == "" {
 		return nil, nil
-	case strings.HasPrefix(l, "event:"):
-		p.eventName = strings.TrimSpace(strings.TrimPrefix(l, "event:"))
-		return nil, nil
-	case strings.HasPrefix(l, "data:"):
-		payload := strings.TrimSpace(strings.TrimPrefix(l, "data:"))
-		if payload == "" {
-			return nil, nil
-		}
-		if payload == "[DONE]" {
-			p.done = true
-			return p.closeOpenTools(), nil
-		}
-		return p.handleData(payload), nil
-	default:
-		return nil, nil // unknown line; tolerate trailing garbage
 	}
+	if payload == "[DONE]" {
+		p.done = true
+		return p.closeOpenTools(), nil
+	}
+	var f upStreamFrame
+	if err := json.Unmarshal([]byte(payload), &f); err != nil {
+		p.done = true
+		return nil, fmt.Errorf("malformed event: %w", err)
+	}
+	return p.handleEvent(name, payload, f), nil
+}
+
+// Finished reports whether the stream's own terminal marker has been seen
+// (response.completed / response.incomplete / response.failed, an error
+// event or [DONE]).
+func (p *UpstreamStreamParser) Finished() bool {
+	return p.done
 }
 
 type upStreamResponse struct {
@@ -97,6 +106,7 @@ type upStreamFrame struct {
 	Type     string            `json:"type"`
 	Code     string            `json:"code"`    // response.error frames
 	Message  string            `json:"message"` // response.error frames
+	Error    json.RawMessage   `json:"error"`   // error object carried by a non-terminal event
 	ItemID   string            `json:"item_id"`
 	Delta    string            `json:"delta"`
 	Response *upStreamResponse `json:"response"`
@@ -108,16 +118,16 @@ type upStreamFrame struct {
 	} `json:"item"`
 }
 
-func (p *UpstreamStreamParser) handleData(payload string) []ir.StreamEvent {
-	var f upStreamFrame
-	if err := json.Unmarshal([]byte(payload), &f); err != nil {
-		return nil // malformed frame: skip, keep the stream alive
-	}
+func (p *UpstreamStreamParser) handleEvent(name, payload string, f upStreamFrame) []ir.StreamEvent {
 	etype := f.Type
 	if etype == "" {
-		etype = p.eventName // data-only framing: identify by payload type
+		etype = name // data-only framing: identify by the event: field
 	}
-	p.eventName = "" // a data frame consumes the pending event name
+	carriesError := !isNull(f.Error) || (f.Response != nil && !isNull(f.Response.Error))
+	if carriesError || etype == "response.failed" || etype == "response.error" || etype == "error" {
+		p.done = true
+		return p.errorEvents(f, etype)
+	}
 
 	switch etype {
 	case "response.created":
@@ -136,6 +146,11 @@ func (p *UpstreamStreamParser) handleData(payload string) []ir.StreamEvent {
 			return nil
 		}
 		return p.ensureStarted(ir.StreamEvent{Kind: ir.EvTextDelta, Text: f.Delta})
+	case "response.refusal.delta":
+		if f.Delta == "" {
+			return nil
+		}
+		return p.ensureStarted(ir.StreamEvent{Kind: ir.EvRefusalDelta, Text: f.Delta})
 	case "response.output_item.added":
 		if f.Item == nil || f.Item.Type != "function_call" {
 			return nil // message / reasoning items open implicitly on first delta
@@ -184,12 +199,6 @@ func (p *UpstreamStreamParser) handleData(payload string) []ir.StreamEvent {
 			fin = ir.FinishContentFilter
 		}
 		return p.finishEvents(f.Response, fin)
-	case "response.failed":
-		p.done = true
-		return p.errorEvents(f, etype)
-	case "response.error", "error":
-		p.done = true
-		return p.errorEvents(f, etype)
 	default:
 		return nil
 	}
@@ -210,29 +219,35 @@ func (p *UpstreamStreamParser) finishEvents(resp *upStreamResponse, fin ir.Finis
 	return evs
 }
 
-// errorEvents converts a failed/error terminal event into EvError, classified
-// from the carried error payload (response.error object, or the frame-level
-// code/message of bare response.error events) when present.
+// errorEvents converts a failing event into EvError, classified from the
+// error payload it carries: the event's own error object, the response.error
+// object of a response.failed event, or the frame-level code/message of bare
+// response.error events. An event without a usable payload reports a generic
+// upstream error naming the event type.
 func (p *UpstreamStreamParser) errorEvents(f upStreamFrame, etype string) []ir.StreamEvent {
 	ue := &ir.UpstreamError{Status: 502, Kind: ir.ErrUpstream,
-		Message: "upstream stream failed (" + etype + ")", Retryable: true}
+		Message: "upstream stream failed (" + etype + ")"}
 	switch {
-	case f.Response != nil && !isNull(f.Response.Error):
-		var env struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
+	case !isNull(f.Error):
+		if c := classifyEnvelope(f.Error); c != nil {
+			ue = c
 		}
-		if json.Unmarshal(f.Response.Error, &env) == nil && env.Message != "" {
-			ue = classifyUpstreamError(env.Message, "", env.Code)
+	case f.Response != nil && !isNull(f.Response.Error):
+		if c := classifyEnvelope(f.Response.Error); c != nil {
+			ue = c
 		}
 	case f.Message != "":
 		ue = classifyUpstreamError(f.Message, "", f.Code)
 	}
+	return abortEvent(ue)
+}
+
+// abortEvent renders an upstream error as the IR event that aborts the stream.
+func abortEvent(ue *ir.UpstreamError) []ir.StreamEvent {
 	return []ir.StreamEvent{{
 		Kind:       ir.EvError,
 		ErrCode:    ue.Kind,
 		ErrMsg:     ue.Message,
-		Retryable:  ue.Retryable,
 		HTTPStatus: ue.Status,
 	}}
 }

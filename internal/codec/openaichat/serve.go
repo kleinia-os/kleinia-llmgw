@@ -30,6 +30,7 @@ type clientRespChoice struct {
 type clientMessageOut struct {
 	Role             string          `json:"role"` // "assistant"
 	Content          *string         `json:"content"`
+	Refusal          string          `json:"refusal,omitempty"`
 	ReasoningContent string          `json:"reasoning_content,omitempty"`
 	ToolCalls        []clientToolOut `json:"tool_calls,omitempty"`
 }
@@ -76,7 +77,10 @@ func usageToClient(u ir.Usage) clientUsage {
 	return c
 }
 
-// WriteClientResponse writes a complete non-streaming chat.completion.
+// WriteClientResponse writes a complete non-streaming chat.completion. The
+// message's content is null when the result holds no text part (a refusal or
+// a bare tool call); thinking parts are surfaced as reasoning_content,
+// refusal parts as refusal.
 func WriteClientResponse(w http.ResponseWriter, res ir.Response) error {
 	msg := clientMessageOut{Role: "assistant"}
 	var text string
@@ -88,6 +92,8 @@ func WriteClientResponse(w http.ResponseWriter, res ir.Response) error {
 			hasText = true
 		case ir.PartThinking:
 			msg.ReasoningContent += p.Text
+		case ir.PartRefusal:
+			msg.Refusal += p.Text
 		case ir.PartToolUse:
 			msg.ToolCalls = append(msg.ToolCalls, clientToolOut{
 				ID:   p.ToolCallID,
@@ -118,25 +124,56 @@ func WriteClientResponse(w http.ResponseWriter, res ir.Response) error {
 	})
 }
 
-// WriteClientError writes an OpenAI-style error envelope:
-// {"error":{"message":...,"type":...,"param":"","code":...}}.
-func WriteClientError(w http.ResponseWriter, status int, kind, msg string) error {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	return json.NewEncoder(w).Encode(struct {
-		Error clientErrBody `json:"error"`
-	}{
-		Error: clientErrBody{Message: msg, Type: errorTypeForKind(kind), Code: kind},
-	})
-}
+// ---- errors ----
 
+// clientErrBody is the "error" object of an OpenAI error response:
+// {"message":...,"type":...,"param":null,"code":...}. param is always null on
+// this wire; code is null when the error carries no normalized kind.
 type clientErrBody struct {
-	Message string `json:"message"`
-	Type    string `json:"type"`
-	Param   string `json:"param"`
-	Code    string `json:"code"`
+	Message string  `json:"message"`
+	Type    string  `json:"type"`
+	Param   any     `json:"param"`
+	Code    *string `json:"code"`
 }
 
+// newClientErrBody builds the error object for an error answered with the
+// given HTTP status and normalized IR kind ("" when there is none).
+func newClientErrBody(status int, kind, msg string) clientErrBody {
+	body := clientErrBody{Message: msg, Type: errorType(status, kind)}
+	if kind != "" {
+		body.Code = &kind
+	}
+	return body
+}
+
+// errorType returns the OpenAI error type for an error answered with the
+// given HTTP status. The status decides; only when it carries no information
+// (0: a failure that never got an HTTP response) does the normalized kind.
+func errorType(status int, kind string) string {
+	switch {
+	case status == http.StatusBadRequest, status == http.StatusNotFound:
+		return "invalid_request_error"
+	case status == http.StatusUnauthorized:
+		return "authentication_error"
+	case status == http.StatusForbidden:
+		return "permission_error"
+	case status == http.StatusRequestTimeout:
+		return "request_timeout"
+	case status == http.StatusRequestEntityTooLarge:
+		return "request_too_large"
+	case status == http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case status >= 500:
+		return "server_error"
+	case status >= 400:
+		return "invalid_request_error" // every other client error is a malformed request
+	}
+	return errorTypeForKind(kind)
+}
+
+// errorTypeForKind maps a normalized IR error kind to the OpenAI error type.
+// It is the fallback for errors that have no HTTP status: connection
+// failures and in-band upstream errors without a numeric code.
 func errorTypeForKind(kind string) string {
 	switch kind {
 	case ir.ErrInvalidKey:
@@ -148,6 +185,36 @@ func errorTypeForKind(kind string) string {
 	default:
 		return "api_error"
 	}
+}
+
+// WriteClientError writes an OpenAI-style error envelope:
+// {"error":{"message":...,"type":...,"param":null,"code":...}}. The error
+// type follows the HTTP status; code carries the normalized kind.
+func WriteClientError(w http.ResponseWriter, status int, kind, msg string) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	return json.NewEncoder(w).Encode(struct {
+		Error clientErrBody `json:"error"`
+	}{Error: newClientErrBody(status, kind, msg)})
+}
+
+// WriteClientStreamError writes a single SSE error frame into a stream whose
+// headers are already on the wire:
+//
+//	data: {"error":{"message":...,"type":...,"param":null,"code":...}}
+//
+// The frame ends the stream: no finish chunk and no [DONE] sentinel follow
+// it. status selects the error type exactly as WriteClientError does; it is
+// not sent again.
+func WriteClientStreamError(w http.ResponseWriter, status int, kind, msg string) error {
+	b, err := json.Marshal(struct {
+		Error clientErrBody `json:"error"`
+	}{Error: newClientErrBody(status, kind, msg)})
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "data: %s\n\n", b)
+	return err
 }
 
 // ---- streaming response (SSE encoder) ----
@@ -170,6 +237,7 @@ type clientChoice struct {
 type clientDelta struct {
 	Role             string               `json:"role,omitempty"`
 	Content          string               `json:"content,omitempty"`
+	Refusal          string               `json:"refusal,omitempty"`
 	ReasoningContent string               `json:"reasoning_content,omitempty"`
 	ToolCalls        []clientToolDeltaOut `json:"tool_calls,omitempty"`
 }
@@ -188,7 +256,10 @@ type clientToolFnDelta struct {
 
 // ClientStreamEncoder writes OpenAI-style SSE: plain "data: {...}\n\n" lines
 // terminated by "data: [DONE]". The opening chunk (delta:{role:"assistant"})
-// is written lazily on the first Emit.
+// is written lazily on the first Emit. An EvError event writes a single
+// {"error":...} frame — without an opening chunk when nothing was streamed
+// yet — and seals the encoder: later events and Close write nothing, so no
+// finish chunk and no [DONE] follow an error.
 type ClientStreamEncoder struct {
 	w        http.ResponseWriter
 	id       string
@@ -196,6 +267,7 @@ type ClientStreamEncoder struct {
 	model    string
 	opened   bool
 	finished bool
+	failed   bool
 	toolIdx  map[string]int // IR ToolID -> wire index 0..n
 	nTools   int
 }
@@ -217,6 +289,13 @@ func NewClientStreamEncoder(w http.ResponseWriter) *ClientStreamEncoder {
 
 // Emit converts one IR stream event into SSE chunks.
 func (e *ClientStreamEncoder) Emit(ev ir.StreamEvent) error {
+	if e.failed {
+		return nil // the error frame is the last thing this stream carries
+	}
+	if ev.Kind == ir.EvError {
+		e.failed = true
+		return WriteClientStreamError(e.w, ev.HTTPStatus, ev.ErrCode, ev.ErrMsg)
+	}
 	if ev.Model != "" {
 		e.model = ev.Model
 	}
@@ -236,6 +315,11 @@ func (e *ClientStreamEncoder) Emit(ev ir.StreamEvent) error {
 			return nil
 		}
 		return e.sendChoices(clientChoice{Index: 0, Delta: clientDelta{ReasoningContent: ev.Text}})
+	case ir.EvRefusalDelta:
+		if ev.Text == "" {
+			return nil
+		}
+		return e.sendChoices(clientChoice{Index: 0, Delta: clientDelta{Refusal: ev.Text}})
 	case ir.EvToolStart:
 		idx := e.nTools
 		e.nTools++
@@ -265,17 +349,17 @@ func (e *ClientStreamEncoder) Emit(ev ir.StreamEvent) error {
 		e.finished = true
 		fr := finishToWire(ev.Finish)
 		return e.sendChoices(clientChoice{Index: 0, Delta: clientDelta{}, FinishReason: &fr})
-	case ir.EvError:
-		return e.writeRaw(struct {
-			Error clientErrBody `json:"error"`
-		}{Error: clientErrBody{Message: ev.ErrMsg, Type: errorTypeForKind(ev.ErrCode), Code: ev.ErrCode}})
 	}
 	return nil
 }
 
 // Close terminates the stream: a finish chunk (if none was emitted yet) and
-// then the [DONE] sentinel.
+// then the [DONE] sentinel. After an error it writes nothing: the error frame
+// already ended the stream.
 func (e *ClientStreamEncoder) Close(finish ir.Finish) error {
+	if e.failed {
+		return nil
+	}
 	if e.opened && !e.finished {
 		fr := finishToWire(finish)
 		if err := e.sendChoices(clientChoice{Index: 0, Delta: clientDelta{}, FinishReason: &fr}); err != nil {

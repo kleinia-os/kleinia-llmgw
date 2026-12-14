@@ -1,7 +1,9 @@
 package dbusapi
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -11,7 +13,7 @@ import (
 
 	"github.com/godbus/dbus/v5"
 
-	"kleinia.io/llmgw/internal/server"
+	"kleinia.io/llmgw/internal/pricer"
 	"kleinia.io/llmgw/internal/store"
 )
 
@@ -27,7 +29,7 @@ type ifaceEntry struct {
 
 type methodEntry struct {
 	nArgs  int    // expected len(msg.Body)
-	action string // polkit action id, "" = read-only method
+	action string // polkit action id; "" for a method that neither changes state nor spends upstream quota
 	fn     func(g *Gateway, sender string, msg *dbus.Message) ([]any, *dbus.Error)
 }
 
@@ -163,6 +165,8 @@ type addSourceReq struct {
 	Models   []modelJSON `json:"models"`
 	Priority *int        `json:"priority"`
 	Weight   *int        `json:"weight"`
+	// Enabled is optional: a payload without it creates the source enabled.
+	Enabled *bool `json:"enabled"`
 }
 
 type updateSourceReq struct {
@@ -228,6 +232,7 @@ type usageJSON struct {
 	Stream        bool     `json:"stream"`
 	Status        int      `json:"status"`
 	Degraded      bool     `json:"degraded"`
+	Estimated     bool     `json:"estimated"` // token counts are a local estimate, not upstream-reported
 	Session       string   `json:"session"`
 	ErrorKind     string   `json:"error_kind"`
 }
@@ -254,7 +259,7 @@ func newDispatchTree() dispatchTree {
 					"RemoveSource": {nArgs: 1, action: ActionManage, fn: (*Gateway).mRemoveSource},
 					"SetPriority":  {nArgs: 2, action: ActionManage, fn: (*Gateway).mSetPriority},
 					"SetWeight":    {nArgs: 2, action: ActionManage, fn: (*Gateway).mSetWeight},
-					"TestSource":   {nArgs: 1, fn: (*Gateway).mTestSource},
+					"TestSource":   {nArgs: 1, action: ActionManage, fn: (*Gateway).mTestSource},
 				},
 			},
 			ifaceKeys: {
@@ -381,8 +386,8 @@ func (g *Gateway) mListSources(_ string, _ *dbus.Message) ([]any, *dbus.Error) {
 			h.State = "disabled"
 		}
 		if hp, ok := health[src.ID]; ok && hp.state != "disabled" {
-			h.State = hp.state
-			h.Fails = hp.fails
+			h.State, h.Fails = hp.state, hp.fails
+			h.CoolingUntil = coolingUntilRFC3339(hp.coolingUntil)
 		}
 		b, err := json.Marshal(sourceJSON{
 			ID: src.ID, Name: src.Name, Type: src.Type, BaseURL: src.BaseURL,
@@ -403,21 +408,26 @@ func (g *Gateway) mAddSource(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
 		return nil, derr
 	}
 	var req addSourceReq
-	if err := json.Unmarshal([]byte(raw), &req); err != nil {
-		return nil, invalidArgs("AddSource: bad json: %v", err)
+	if derr := decodePayload("AddSource", raw, &req); derr != nil {
+		return nil, derr
 	}
-	if req.Name == "" || req.Type == "" || req.BaseURL == "" {
-		return nil, invalidArgs("AddSource: name, type and base_url are required")
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
 	}
 	src := store.Source{Name: req.Name, Type: req.Type, BaseURL: req.BaseURL,
-		APIKey: req.APIKey, Enabled: true}
+		APIKey: req.APIKey, Enabled: enabled}
 	if req.Priority != nil {
 		src.Priority = *req.Priority
 	}
 	if req.Weight != nil {
 		src.Weight = *req.Weight
 	}
-	id, err := g.opts.Store.AddSource(src, modelMappings(req.Models))
+	src, models, verr := validateSource(src, modelMappings(req.Models))
+	if verr != nil {
+		return nil, invalidArgs("%v", verr)
+	}
+	id, err := g.opts.Store.AddSource(src, models)
 	if err != nil {
 		return nil, dbusError("org.freedesktop.DBus.Error.Failed", "add source: %v", err)
 	}
@@ -435,12 +445,12 @@ func (g *Gateway) mUpdateSource(_ string, msg *dbus.Message) ([]any, *dbus.Error
 		return nil, derr
 	}
 	var req updateSourceReq
-	if err := json.Unmarshal([]byte(raw), &req); err != nil {
-		return nil, invalidArgs("UpdateSource: bad json: %v", err)
+	if derr := decodePayload("UpdateSource", raw, &req); derr != nil {
+		return nil, derr
 	}
-	src, models, ok := g.sourceByID(int64(id))
-	if !ok {
-		return nil, invalidArgs("UpdateSource: no source %d", id)
+	src, models, err := g.sourceByID(int64(id))
+	if err != nil {
+		return nil, sourceLookupError("UpdateSource", err, int64(id))
 	}
 	// Overlay only the fields the caller provided; api_key set to "" in the
 	// json clears it, api_key absent keeps the stored one.
@@ -468,6 +478,10 @@ func (g *Gateway) mUpdateSource(_ string, msg *dbus.Message) ([]any, *dbus.Error
 	if req.Models != nil {
 		models = modelMappings(*req.Models)
 	}
+	src, models, verr := validateSource(src, models)
+	if verr != nil {
+		return nil, invalidArgs("%v", verr)
+	}
 	if err := g.opts.Store.UpdateSource(src, models); err != nil {
 		return nil, dbusError("org.freedesktop.DBus.Error.Failed", "update source: %v", err)
 	}
@@ -488,14 +502,14 @@ func (g *Gateway) mRemoveSource(_ string, msg *dbus.Message) ([]any, *dbus.Error
 }
 
 func (g *Gateway) mSetPriority(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
-	return g.mutatePriorityWeight(msg, true)
+	return g.mutatePriorityWeight("SetPriority", msg, true)
 }
 
 func (g *Gateway) mSetWeight(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
-	return g.mutatePriorityWeight(msg, false)
+	return g.mutatePriorityWeight("SetWeight", msg, false)
 }
 
-func (g *Gateway) mutatePriorityWeight(msg *dbus.Message, priority bool) ([]any, *dbus.Error) {
+func (g *Gateway) mutatePriorityWeight(method string, msg *dbus.Message, priority bool) ([]any, *dbus.Error) {
 	id, derr := bodyUint32(msg.Body, 0)
 	if derr != nil {
 		return nil, derr
@@ -504,14 +518,18 @@ func (g *Gateway) mutatePriorityWeight(msg *dbus.Message, priority bool) ([]any,
 	if derr != nil {
 		return nil, derr
 	}
-	src, models, ok := g.sourceByID(int64(id))
-	if !ok {
-		return nil, invalidArgs("no source %d", id)
+	src, models, err := g.sourceByID(int64(id))
+	if err != nil {
+		return nil, sourceLookupError(method, err, int64(id))
 	}
 	if priority {
 		src.Priority = int(v)
 	} else {
 		src.Weight = int(v)
+	}
+	src, models, verr := validateSource(src, models)
+	if verr != nil {
+		return nil, invalidArgs("%v", verr)
 	}
 	if err := g.opts.Store.UpdateSource(src, models); err != nil {
 		return nil, dbusError("org.freedesktop.DBus.Error.Failed", "update source: %v", err)
@@ -520,7 +538,8 @@ func (g *Gateway) mutatePriorityWeight(msg *dbus.Message, priority bool) ([]any,
 	return nil, nil
 }
 
-// testClient is the HTTP client for TestSource (10s per spec).
+// testClient is the HTTP client TestSource probes an upstream with; a probe
+// is abandoned after 10 seconds.
 var testClient = &http.Client{Timeout: 10 * time.Second}
 
 func (g *Gateway) mTestSource(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
@@ -528,9 +547,9 @@ func (g *Gateway) mTestSource(_ string, msg *dbus.Message) ([]any, *dbus.Error) 
 	if derr != nil {
 		return nil, derr
 	}
-	src, _, ok := g.sourceByID(int64(id))
-	if !ok {
-		return nil, invalidArgs("TestSource: no source %d", id)
+	src, _, err := g.sourceByID(int64(id))
+	if err != nil {
+		return nil, sourceLookupError("TestSource", err, int64(id))
 	}
 	res := testResultJSON{OK: true}
 	start := time.Now()
@@ -597,21 +616,38 @@ func modelMappings(models []modelJSON) []store.ModelMapping {
 	return out
 }
 
-func (g *Gateway) sourceByID(id int64) (store.Source, []store.ModelMapping, bool) {
+// errNoSuchSource is what sourceByID reports for an id no source has.
+var errNoSuchSource = errors.New("no such source")
+
+// sourceByID loads one source together with its model mappings. An unknown
+// id is an error wrapping errNoSuchSource; any other error comes from the
+// store.
+func (g *Gateway) sourceByID(id int64) (store.Source, []store.ModelMapping, error) {
 	srcs, err := g.opts.Store.ListSources()
 	if err != nil {
-		return store.Source{}, nil, false
+		return store.Source{}, nil, err
 	}
 	for _, src := range srcs {
-		if src.ID == id {
-			models, err := g.opts.Store.SourceModels(id)
-			if err != nil {
-				return store.Source{}, nil, false
-			}
-			return src, models, true
+		if src.ID != id {
+			continue
 		}
+		models, err := g.opts.Store.SourceModels(id)
+		if err != nil {
+			return store.Source{}, nil, err
+		}
+		return src, models, nil
 	}
-	return store.Source{}, nil, false
+	return store.Source{}, nil, fmt.Errorf("%d: %w", id, errNoSuchSource)
+}
+
+// sourceLookupError turns a sourceByID failure into the D-Bus error its
+// caller returns: an unknown id is InvalidArgs, a failing store is Failed.
+// method names the D-Bus method in the message.
+func sourceLookupError(method string, err error, id int64) *dbus.Error {
+	if errors.Is(err, errNoSuchSource) {
+		return invalidArgs("%s: no source %d", method, id)
+	}
+	return dbusError("org.freedesktop.DBus.Error.Failed", "load source %d: %v", id, err)
 }
 
 // ---------------------------------------------------------------------------
@@ -638,6 +674,11 @@ func (g *Gateway) mListKeys(_ string, _ *dbus.Message) ([]any, *dbus.Error) {
 	return []any{out}, nil
 }
 
+// mIssueKey creates a key for the app named by the first argument and
+// returns its secret and id. The limits JSON is validated before anything is
+// written: an allow-list entry must be non-empty and listed once, a limit
+// must not be negative (0 or absent means unlimited), aid is trimmed and
+// must not be bound to another key.
 func (g *Gateway) mIssueKey(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
 	app, derr := bodyString(msg.Body, 0)
 	if derr != nil {
@@ -647,31 +688,58 @@ func (g *Gateway) mIssueKey(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
 	if derr != nil {
 		return nil, derr
 	}
-	var req keyLimitsReq
-	if limitsRaw != "" {
-		if err := json.Unmarshal([]byte(limitsRaw), &req); err != nil {
-			return nil, invalidArgs("IssueKey: bad limits json: %v", err)
-		}
+	req, derr := decodeKeyLimits("IssueKey", limitsRaw)
+	if derr != nil {
+		return nil, derr
+	}
+	app = strings.TrimSpace(app)
+	if app == "" {
+		return nil, invalidArgs("name must not be empty")
+	}
+	aid := ""
+	if req.AID != nil {
+		aid = *req.AID
+	}
+	if derr := g.checkAIDFree(aid, ""); derr != nil {
+		return nil, derr
 	}
 	models := "*"
-	if req.Models != nil && *req.Models != "" {
+	if req.Models != nil {
 		models = *req.Models
 	}
-	k, err := g.opts.Store.AddKey(app, models, req.RPM, req.TPM, req.DailyTokens)
+	k, err := g.opts.Store.AddKey(app, models,
+		limitOrNil(req.RPM), limitOrNil(req.TPM), limitOrNil(req.DailyTokens))
 	if err != nil {
 		return nil, dbusError("org.freedesktop.DBus.Error.Failed", "issue key: %v", err)
 	}
-	if req.AID != nil && *req.AID != "" {
-		if err := g.opts.Store.BindKeyAID(app, *req.AID); err != nil {
+	if aid != "" {
+		if err := g.opts.Store.BindKeyAID(app, aid); err != nil {
 			return nil, dbusError("org.freedesktop.DBus.Error.Failed", "bind aid: %v", err)
 		}
 	}
 	return []any{k.Key, uint32(k.ID)}, nil
 }
 
+// decodeKeyLimits unmarshals and validates the limits payload of IssueKey
+// and UpdateKey. An empty string carries no limits at all.
+func decodeKeyLimits(method, raw string) (keyLimitsReq, *dbus.Error) {
+	var req keyLimitsReq
+	if raw != "" {
+		if derr := decodePayload(method, raw, &req); derr != nil {
+			return keyLimitsReq{}, derr
+		}
+	}
+	req, err := validateKeyLimits(req)
+	if err != nil {
+		return keyLimitsReq{}, invalidArgs("%v", err)
+	}
+	return req, nil
+}
+
 // mUpdateKey patches one key's limits (models allow-list, rpm/tpm/daily,
 // AID binding). Patch JSON uses the IssueKey shape: absent fields keep their
-// current value; a limit of 0 clears it (unlimited); aid "" detaches.
+// current value; a limit of 0 clears it (unlimited); aid "" detaches. The
+// patch is validated by the same rules as IssueKey.
 func (g *Gateway) mUpdateKey(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
 	name, derr := bodyString(msg.Body, 0)
 	if derr != nil {
@@ -681,10 +749,13 @@ func (g *Gateway) mUpdateKey(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
 	if derr != nil {
 		return nil, derr
 	}
-	var req keyLimitsReq
-	if patchRaw != "" {
-		if err := json.Unmarshal([]byte(patchRaw), &req); err != nil {
-			return nil, invalidArgs("UpdateKey: bad patch json: %v", err)
+	req, derr := decodeKeyLimits("UpdateKey", patchRaw)
+	if derr != nil {
+		return nil, derr
+	}
+	if req.AID != nil {
+		if derr := g.checkAIDFree(*req.AID, name); derr != nil {
+			return nil, derr
 		}
 	}
 	if err := g.opts.Store.UpdateKey(name, req.Models, req.RPM, req.TPM,
@@ -692,6 +763,27 @@ func (g *Gateway) mUpdateKey(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
 		return nil, dbusError("org.freedesktop.DBus.Error.Failed", "update key: %v", err)
 	}
 	return nil, nil
+}
+
+// checkAIDFree makes sure that no key other than the one named self holds
+// aid, so that binding it cannot run into the store's unique index. An
+// identity that is already bound — to a key in any state — is reported as
+// InvalidArgs together with the key holding it.
+func (g *Gateway) checkAIDFree(aid, self string) *dbus.Error {
+	if aid == "" {
+		return nil
+	}
+	k, err := g.opts.Store.FindKeyByAID(aid)
+	switch {
+	case err == nil:
+		if k.Name != self {
+			return invalidArgs("aid %q is already bound to key %q", aid, k.Name)
+		}
+	case errors.Is(err, sql.ErrNoRows):
+	default:
+		return dbusError("org.freedesktop.DBus.Error.Failed", "find key by aid: %v", err)
+	}
+	return nil
 }
 
 func (g *Gateway) keyAction(msg *dbus.Message, f func(name string) error) ([]any, *dbus.Error) {
@@ -721,7 +813,7 @@ func (g *Gateway) mRevokeKey(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
 // io.kleinia.Models1 (per-alias pricing for cost estimation)
 // ---------------------------------------------------------------------------
 
-func (g *Gateway) pricer() (*server.Pricer, *dbus.Error) {
+func (g *Gateway) pricer() (*pricer.Pricer, *dbus.Error) {
 	if g.opts.Pricer == nil {
 		return nil, dbusError("org.freedesktop.DBus.Error.Failed",
 			"price table not configured")
@@ -748,6 +840,7 @@ func (g *Gateway) mListPrices(_ string, _ *dbus.Message) ([]any, *dbus.Error) {
 
 // mSetPrice takes the price components as a JSON string: absent keys are
 // "not enabled" for that model (e.g. no cache pricing).
+//
 //	{"input_per_mtok":0.14,"output_per_mtok":0.42,
 //	 "cache_read_per_mtok":0.014,"cache_write_per_mtok":0.175}
 func (g *Gateway) mSetPrice(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
@@ -763,9 +856,9 @@ func (g *Gateway) mSetPrice(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
 	if derr != nil {
 		return nil, derr
 	}
-	var mp server.ModelPrice
-	if err := json.Unmarshal([]byte(raw), &mp); err != nil {
-		return nil, invalidArgs("SetPrice: bad price json: %v", err)
+	var mp pricer.ModelPrice
+	if derr := decodePayload("SetPrice", raw, &mp); derr != nil {
+		return nil, derr
 	}
 	if err := pr.Set(alias, mp); err != nil {
 		return nil, invalidArgs("SetPrice: %v", err)
@@ -881,6 +974,7 @@ func marshalAggs(aggs []store.Agg) (string, error) {
 
 // mLogs is the paginated call-log surface: one page of rows plus the total
 // matching count. filter JSON (all optional):
+//
 //	{"ident":"opencode","model":"m1","source":"primary",
 //	 "search":"timeout","errors":true}
 func (g *Gateway) mLogs(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
@@ -906,14 +1000,14 @@ func (g *Gateway) mLogs(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
 	f := store.UsageFilter{Since: since}
 	if filterRaw != "" {
 		var req struct {
-			Ident   string `json:"ident"`
-			Model   string `json:"model"`
-			Source  string `json:"source"`
-			Search  string `json:"search"`
-			Errors  *bool  `json:"errors"`
+			Ident  string `json:"ident"`
+			Model  string `json:"model"`
+			Source string `json:"source"`
+			Search string `json:"search"`
+			Errors *bool  `json:"errors"`
 		}
-		if err := json.Unmarshal([]byte(filterRaw), &req); err != nil {
-			return nil, invalidArgs("Logs: bad filter json: %v", err)
+		if derr := decodePayload("Logs", filterRaw, &req); derr != nil {
+			return nil, derr
 		}
 		f.Ident, f.Model, f.Source = req.Ident, req.Model, req.Source
 		f.Search, f.HasError = req.Search, req.Errors
@@ -922,24 +1016,39 @@ func (g *Gateway) mLogs(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
 	if err != nil {
 		return nil, dbusError("org.freedesktop.DBus.Error.Failed", "logs: %v", err)
 	}
+	out, derr := marshalUsageRows(rows)
+	if derr != nil {
+		return nil, derr
+	}
+	return []any{out, uint32(total)}, nil
+}
+
+// usageToJSON converts one usage row into its wire shape. It is the single
+// place a row leaves the daemon, so every row handed out — by Recent and by
+// Logs — carries the same keys.
+func usageToJSON(r store.UsageRow) usageJSON {
+	return usageJSON{
+		TS: r.TS, ReqID: r.ReqID, KeyID: r.KeyID, KeyName: r.KeyName, AID: r.AID,
+		SourceID: r.SourceID, SourceName: r.SourceName, ClientFormat: r.ClientFormat,
+		ModelAlias: r.ModelAlias, UpstreamModel: r.UpstreamModel,
+		In: r.In, Out: r.Out, CacheRead: r.CacheRead, CacheWrite: r.CacheWrite,
+		Reasoning: r.Reasoning, Cost: r.Cost, LatencyMS: r.LatencyMS, TTFTMS: r.TTFTMS,
+		Stream: r.Stream, Status: r.Status, Degraded: r.Degraded, Estimated: r.Estimated,
+		Session: r.Session, ErrorKind: r.ErrorKind,
+	}
+}
+
+// marshalUsageRows renders usage rows as the JSON strings the wire carries.
+func marshalUsageRows(rows []store.UsageRow) ([]string, *dbus.Error) {
 	out := make([]string, 0, len(rows))
 	for _, r := range rows {
-		u := usageJSON{
-			TS: r.TS, ReqID: r.ReqID, KeyID: r.KeyID, KeyName: r.KeyName, AID: r.AID,
-			SourceID: r.SourceID, SourceName: r.SourceName, ClientFormat: r.ClientFormat,
-			ModelAlias: r.ModelAlias, UpstreamModel: r.UpstreamModel,
-			In: r.In, Out: r.Out, CacheRead: r.CacheRead, CacheWrite: r.CacheWrite,
-			Reasoning: r.Reasoning, Cost: r.Cost, LatencyMS: r.LatencyMS, TTFTMS: r.TTFTMS,
-			Stream: r.Stream, Status: r.Status, Degraded: r.Degraded,
-			Session: r.Session, ErrorKind: r.ErrorKind,
-		}
-		b, err := json.Marshal(u)
+		b, err := json.Marshal(usageToJSON(r))
 		if err != nil {
 			return nil, dbusError("org.freedesktop.DBus.Error.Failed", "marshal row: %v", err)
 		}
 		out = append(out, string(b))
 	}
-	return []any{out, uint32(total)}, nil
+	return out, nil
 }
 
 func (g *Gateway) mRecent(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
@@ -951,34 +1060,28 @@ func (g *Gateway) mRecent(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
 	if err != nil {
 		return nil, dbusError("org.freedesktop.DBus.Error.Failed", "recent usage: %v", err)
 	}
-	out := make([]string, 0, len(rows))
-	for _, r := range rows {
-		u := usageJSON{
-			TS: r.TS, ReqID: r.ReqID, KeyID: r.KeyID, KeyName: r.KeyName, AID: r.AID,
-			SourceID: r.SourceID, SourceName: r.SourceName, ClientFormat: r.ClientFormat,
-			ModelAlias: r.ModelAlias, UpstreamModel: r.UpstreamModel,
-			In: r.In, Out: r.Out, CacheRead: r.CacheRead, CacheWrite: r.CacheWrite,
-			Reasoning: r.Reasoning, Cost: r.Cost, LatencyMS: r.LatencyMS, TTFTMS: r.TTFTMS,
-			Stream: r.Stream, Status: r.Status, Degraded: r.Degraded,
-			Session: r.Session, ErrorKind: r.ErrorKind,
-		}
-		b, err := json.Marshal(u)
-		if err != nil {
-			return nil, dbusError("org.freedesktop.DBus.Error.Failed", "marshal row: %v", err)
-		}
-		out = append(out, string(b))
+	out, derr := marshalUsageRows(rows)
+	if derr != nil {
+		return nil, derr
 	}
 	return []any{out}, nil
 }
 
+// mKeyWindows reports the live quota windows of one identity, addressed as
+// "key:<name>" or "aid:<aid>". The reply JSON is
+// {"rpm","tpm","daily","limits":{"rpm","tpm","daily_tokens"}}: the counters
+// are what the identity consumed, each limit is null when unlimited. For an
+// identity without a bound key every limit is null; a bound key contributes
+// its limits whatever the key's state.
 func (g *Gateway) mKeyWindows(_ string, msg *dbus.Message) ([]any, *dbus.Error) {
 	ident, derr := bodyString(msg.Body, 0)
 	if derr != nil {
 		return nil, derr
 	}
 	var (
-		rpm, tpm, daily int64
-		limits          struct {
+		win    store.Window
+		key    store.Key
+		limits struct {
 			RPM         *int64 `json:"rpm"`
 			TPM         *int64 `json:"tpm"`
 			DailyTokens *int64 `json:"daily_tokens"`
@@ -988,17 +1091,28 @@ func (g *Gateway) mKeyWindows(_ string, msg *dbus.Message) ([]any, *dbus.Error) 
 	switch {
 	case strings.HasPrefix(ident, "key:"):
 		name := strings.TrimPrefix(ident, "key:")
-		k, _, ok := g.keyByName(name)
-		if !ok {
-			return nil, invalidArgs("KeyWindows: no key %q", name)
+		key, err = g.keyByName(name)
+		if err != nil {
+			if errors.Is(err, errNoSuchKey) {
+				return nil, invalidArgs("KeyWindows: no key %q", name)
+			}
+			return nil, dbusError("org.freedesktop.DBus.Error.Failed", "find key: %v", err)
 		}
-		rpm, tpm, daily, err = g.opts.Store.KeyWindows(k.ID)
-		limits.RPM, limits.TPM, limits.DailyTokens = k.RPM, k.TPM, k.DailyTokens
+		win, err = g.opts.Store.KeyWindows(key.ID)
+		limits.RPM, limits.TPM, limits.DailyTokens = key.RPM, key.TPM, key.DailyTokens
 	case strings.HasPrefix(ident, "aid:"):
 		aid := strings.TrimPrefix(ident, "aid:")
-		rpm, tpm, daily, err = g.opts.Store.AidWindows(aid)
-		if k, kerr := g.opts.Store.FindKeyByAID(aid); kerr == nil {
-			limits.RPM, limits.TPM, limits.DailyTokens = k.RPM, k.TPM, k.DailyTokens
+		win, err = g.opts.Store.AidWindows(aid)
+		if err == nil {
+			k, kerr := g.opts.Store.FindKeyByAID(aid)
+			switch {
+			case kerr == nil:
+				limits.RPM, limits.TPM, limits.DailyTokens = k.RPM, k.TPM, k.DailyTokens
+			case errors.Is(kerr, sql.ErrNoRows):
+				// No key is bound to this identity: its limits stay null.
+			default:
+				return nil, dbusError("org.freedesktop.DBus.Error.Failed", "find key by aid: %v", kerr)
+			}
 		}
 	default:
 		return nil, invalidArgs("KeyWindows: ident must be key:<name> or aid:<aid>")
@@ -1015,24 +1129,29 @@ func (g *Gateway) mKeyWindows(_ string, msg *dbus.Message) ([]any, *dbus.Error) 
 			TPM         *int64 `json:"tpm"`
 			DailyTokens *int64 `json:"daily_tokens"`
 		} `json:"limits"`
-	}{rpm, tpm, daily, limits})
+	}{win.RPM, win.TPM, win.Daily, limits})
 	if err != nil {
 		return nil, dbusError("org.freedesktop.DBus.Error.Failed", "marshal: %v", err)
 	}
 	return []any{string(b)}, nil
 }
 
-func (g *Gateway) keyByName(name string) (store.Key, bool, bool) {
+// errNoSuchKey is what keyByName reports for a name no key has.
+var errNoSuchKey = errors.New("no such key")
+
+// keyByName loads the key named name. An unknown name is an error wrapping
+// errNoSuchKey; any other error comes from the store.
+func (g *Gateway) keyByName(name string) (store.Key, error) {
 	keys, err := g.opts.Store.ListKeys()
 	if err != nil {
-		return store.Key{}, false, false
+		return store.Key{}, err
 	}
 	for _, k := range keys {
 		if k.Name == name {
-			return k, k.Enabled, true
+			return k, nil
 		}
 	}
-	return store.Key{}, false, false
+	return store.Key{}, fmt.Errorf("%q: %w", name, errNoSuchKey)
 }
 
 // ---------------------------------------------------------------------------

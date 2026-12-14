@@ -158,15 +158,10 @@ func TestBuildUpstreamRequestRoundtrip(t *testing.T) {
 	if err := json.Unmarshal(b.Tools[0].InputSchema, &schema); err != nil || schema.Type != "object" {
 		t.Fatalf("input_schema = %s", b.Tools[0].InputSchema)
 	}
-	// unknown extras pass through
-	var thinking struct {
-		Type string `json:"type"`
-	}
-	if len(b.Thinking) == 0 || json.Unmarshal(b.Thinking, &thinking) != nil || thinking.Type != "disabled" {
-		t.Fatalf("thinking passthrough = %s", b.Thinking)
-	}
-	if string(b.Metadata) != `{"user_id":"klein-1"}` {
-		t.Fatalf("metadata passthrough = %s", b.Metadata)
+	// thinking and metadata are hints without an IR spelling: a translated
+	// request leaves them out (only a forwarded one carries them).
+	if len(b.Thinking) != 0 || len(b.Metadata) != 0 {
+		t.Fatalf("untranslatable hints leaked into a translated body: thinking=%s metadata=%s", b.Thinking, b.Metadata)
 	}
 }
 
@@ -186,12 +181,12 @@ func TestBuildUpstreamRequestStreamAndDirect(t *testing.T) {
 	if !strings.Contains(string(body), `"stream":true`) {
 		t.Fatalf("stream flag missing: %s", body)
 	}
-	if !strings.Contains(string(body), `"thinking"`) {
-		t.Fatalf("thinking passthrough missing: %s", body)
+	if strings.Contains(string(body), `"thinking"`) {
+		t.Fatalf("a translated request must not carry client-only fields: %s", body)
 	}
 
 	// hand-built IR: max_tokens default, stop sequences, tool choice,
-	// trailing RoleTool synthesis, image round-trip, Raw collision guard.
+	// trailing RoleTool synthesis, image round-trip.
 	temp := 0.2
 	var mkp int64 = 40
 	req = ir.Request{
@@ -249,29 +244,30 @@ func TestBuildUpstreamRequestStreamAndDirect(t *testing.T) {
 }
 
 func TestBuildUpstreamRequestBodyEdge(t *testing.T) {
-	// Raw keys colliding with owned body fields must not be passed through.
+	// tool_choice "none" has no anthropic spelling: honoring it means the
+	// upstream gets no tools at all, so the model cannot call one.
 	req := ir.Request{
-		Messages: []ir.Message{{Role: ir.RoleUser, Content: []ir.Part{{Type: ir.PartText, Text: "hi"}}}},
-		Raw: map[string]json.RawMessage{
-			"max_tokens": json.RawMessage(`1`),
-			"messages":   json.RawMessage(`[]`),
-			"thinking":   json.RawMessage(`{"type":"enabled"}`),
-			"junk":       json.RawMessage(`null`),
-		},
+		Messages:   []ir.Message{{Role: ir.RoleUser, Content: []ir.Part{{Type: ir.PartText, Text: "hi"}}}},
+		Tools:      []ir.Tool{{Name: "f", ParametersJSON: json.RawMessage(`{"type":"object"}`)}},
+		ToolChoice: &ir.ToolChoice{Type: ir.ToolChoiceNone},
 	}
 	hreq, err := BuildUpstreamRequest(context.Background(), "https://x", "k", "m", req, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(hreq.Body)
-	if !strings.Contains(string(body), `"thinking":{"type":"enabled"}`) {
-		t.Fatalf("thinking passthrough missing: %s", body)
+	if strings.Contains(string(body), `"tools"`) || strings.Contains(string(body), `"tool_choice"`) {
+		t.Fatalf("tool_choice none must leave the body without tools: %s", body)
 	}
-	if strings.Count(string(body), `"max_tokens"`) != 1 || strings.Count(string(body), `"messages"`) != 1 {
-		t.Fatalf("owned field duplicated by passthrough: %s", body)
+
+	// structured output cannot be translated: building must fail loudly
+	strict := true
+	req = ir.Request{
+		Messages:       []ir.Message{{Role: ir.RoleUser, Content: []ir.Part{{Type: ir.PartText, Text: "hi"}}}},
+		ResponseFormat: &ir.ResponseFormat{Type: "json_schema", Name: "p", Strict: &strict, Schema: json.RawMessage(`{"type":"object"}`)},
 	}
-	if strings.Contains(string(body), "junk") {
-		t.Fatalf("null raw value leaked: %s", body)
+	if _, err := BuildUpstreamRequest(context.Background(), "https://x", "k", "m", req, false); err == nil {
+		t.Fatal("response_format silently dropped")
 	}
 
 	// tool_choice mapping
@@ -400,11 +396,10 @@ func TestParseUpstreamBodyErrors(t *testing.T) {
 	// Bodies copied verbatim from captured upstream responses plus the
 	// official anthropic envelope shapes.
 	tests := []struct {
-		name         string
-		body         string
-		wantKind     string
-		wantStatus   int
-		wantRetryble bool
+		name       string
+		body       string
+		wantKind   string
+		wantStatus int
 	}{
 		{
 			name:       "upstream invalid key 401",
@@ -443,11 +438,10 @@ func TestParseUpstreamBodyErrors(t *testing.T) {
 			wantStatus: 401,
 		},
 		{
-			name:         "anthropic rate_limit_error",
-			body:         `{"type":"error","error":{"type":"rate_limit_error","message":"Number of requests too high"}}`,
-			wantKind:     ir.ErrRateLimited,
-			wantStatus:   429,
-			wantRetryble: true,
+			name:       "anthropic rate_limit_error",
+			body:       `{"type":"error","error":{"type":"rate_limit_error","message":"Number of requests too high"}}`,
+			wantKind:   ir.ErrRateLimited,
+			wantStatus: 429,
 		},
 		{
 			name:       "anthropic not_found_error",
@@ -456,18 +450,16 @@ func TestParseUpstreamBodyErrors(t *testing.T) {
 			wantStatus: 404,
 		},
 		{
-			name:         "anthropic overloaded_error",
-			body:         `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`,
-			wantKind:     ir.ErrUpstream,
-			wantStatus:   529,
-			wantRetryble: true,
+			name:       "anthropic overloaded_error",
+			body:       `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`,
+			wantKind:   ir.ErrUpstream,
+			wantStatus: 529,
 		},
 		{
-			name:         "unknown envelope falls back to retryable upstream error",
-			body:         `{"error":{"message":"something odd","type":"weird"}}`,
-			wantKind:     ir.ErrUpstream,
-			wantStatus:   502,
-			wantRetryble: true,
+			name:       "unknown envelope falls back to upstream error",
+			body:       `{"error":{"message":"something odd","type":"weird"}}`,
+			wantKind:   ir.ErrUpstream,
+			wantStatus: 502,
 		},
 	}
 	for _, tt := range tests {
@@ -486,20 +478,95 @@ func TestParseUpstreamBodyErrors(t *testing.T) {
 			if ue.Status != tt.wantStatus {
 				t.Fatalf("status = %d, want %d", ue.Status, tt.wantStatus)
 			}
-			if ue.Retryable != tt.wantRetryble {
-				t.Fatalf("retryable = %v, want %v", ue.Retryable, tt.wantRetryble)
-			}
 			if ue.Message == "" {
 				t.Fatal("empty message")
 			}
 		})
 	}
 
-	if _, err := ParseUpstreamBody([]byte("<html>gateway timeout</html>")); err == nil {
-		t.Fatal("non-JSON body must error")
+	// A 2xx body that is not a message is a broken upstream: the error
+	// carries 502 so the gateway never answers 200 with an error body.
+	for _, body := range []string{"<html>gateway timeout</html>", `{"ok":true}`, `{}`, `null`, `[]`} {
+		_, err := ParseUpstreamBody([]byte(body))
+		var ue *ir.UpstreamError
+		if !errors.As(err, &ue) {
+			t.Fatalf("%s: error %v is not *ir.UpstreamError", body, err)
+		}
+		if ue.Status != http.StatusBadGateway || ue.Kind != ir.ErrUpstream {
+			t.Fatalf("%s: error = %+v, want 502 upstream_error", body, ue)
+		}
 	}
-	if _, err := ParseUpstreamBody([]byte(`{"ok":true}`)); err == nil {
-		t.Fatal("non-message JSON body must error")
+}
+
+func TestBuildUpstreamRequestRaw(t *testing.T) {
+	// Everything the client wrote survives; only model, stream and the
+	// required max_tokens are touched.
+	client := `{"model":"alias","max_tokens":77,"stream":false,"system":[{"type":"text","text":"s","cache_control":{"type":"ephemeral"}}],` +
+		`"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"sig=="}]}],` +
+		`"tools":[{"name":"web_search","type":"web_search_20250305","max_uses":5}],"thinking":{"type":"enabled","budget_tokens":1024},"metadata":{"user_id":"u"}}`
+	hreq, err := BuildUpstreamRequestRaw(context.Background(), "https://upstream.example.test/v1/", "k", "up-model", []byte(client), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hreq.URL.String(); got != "https://upstream.example.test/v1/messages" {
+		t.Fatalf("url = %s", got)
+	}
+	if got := hreq.Header.Get("x-api-key"); got != "k" {
+		t.Fatalf("x-api-key = %q", got)
+	}
+	if got := hreq.Header.Get("anthropic-version"); got != "2023-06-01" {
+		t.Fatalf("anthropic-version = %q", got)
+	}
+	if got := hreq.Header.Get("Accept"); got != "text/event-stream" {
+		t.Fatalf("accept = %q", got)
+	}
+	body, _ := io.ReadAll(hreq.Body)
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	var want map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(client), &want); err != nil {
+		t.Fatal(err)
+	}
+	want["model"], _ = json.Marshal("up-model")
+	want["stream"], _ = json.Marshal(true)
+	if len(got) != len(want) {
+		t.Fatalf("forwarded body has %d fields, client sent %d: %s", len(got), len(want), body)
+	}
+	for k, v := range want {
+		if string(got[k]) != string(v) {
+			t.Fatalf("field %s altered: got %s, client sent %s", k, got[k], v)
+		}
+	}
+
+	// max_tokens is required: a client that omitted it gets the default.
+	hreq, err = BuildUpstreamRequestRaw(context.Background(), "https://x", "k", "m", []byte(`{"model":"a","messages":[]}`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(hreq.Body)
+	if !strings.Contains(string(body), `"max_tokens":4096`) || strings.Contains(string(body), `"stream":true`) {
+		t.Fatalf("overlays = %s", body)
+	}
+	if _, err := BuildUpstreamRequestRaw(context.Background(), "https://x", "k", "m", []byte(`[]`), false); err == nil {
+		t.Fatal("non-object body accepted")
+	}
+}
+
+func TestCheckCrossProtocol(t *testing.T) {
+	plain := ir.Request{Messages: []ir.Message{{Role: ir.RoleUser, Content: []ir.Part{{Type: ir.PartText, Text: "hi"}}}}}
+	if err := CheckCrossProtocol(plain); err != nil {
+		t.Fatalf("translatable request refused: %v", err)
+	}
+	doc := ir.Request{Unsupported: []string{"content[type=document]"}}
+	err := CheckCrossProtocol(doc)
+	if err == nil || err.Error() != "cannot translate to the Anthropic Messages protocol: unsupported content[type=document]" {
+		t.Fatalf("unsupported document: %v", err)
+	}
+	structured := ir.Request{ResponseFormat: &ir.ResponseFormat{Type: "json_object"}}
+	if err := CheckCrossProtocol(structured); err == nil || !strings.Contains(err.Error(), "response_format") {
+		t.Fatalf("response_format must be refused: %v", err)
 	}
 }
 
@@ -557,4 +624,52 @@ func TestUsageConversion(t *testing.T) {
 			t.Fatalf("roundtrip mismatch: %+v vs %+v", ir1, ir2)
 		}
 	})
+}
+
+// TestBuildUpstreamRequestToolsCarryNoType pins the wire shape of a
+// translated tool: the optional "custom" stamp is left out, because
+// OpenAI-compatible gateways drop every tool that carries it and the model
+// then sees no tools at all.
+func TestBuildUpstreamRequestToolsCarryNoType(t *testing.T) {
+	req := ir.Request{
+		Messages: []ir.Message{{Role: ir.RoleUser, Content: []ir.Part{{Type: ir.PartText, Text: "hi"}}}},
+		Sampling: ir.Sampling{MaxTokens: 64},
+		Tools: []ir.Tool{{
+			Name: "get_weather", Description: "Current weather",
+			ParametersJSON: json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}}}`),
+		}},
+		ToolChoice: &ir.ToolChoice{Type: ir.ToolChoiceNamed, Name: "get_weather"},
+	}
+	hreq, err := BuildUpstreamRequest(context.Background(), "https://up.example/v1", "k", "m-up", req, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(hreq.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b struct {
+		Tools      []map[string]json.RawMessage `json:"tools"`
+		ToolChoice struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"tool_choice"`
+	}
+	if err := json.Unmarshal(body, &b); err != nil {
+		t.Fatalf("body: %v\n%s", err, body)
+	}
+	if len(b.Tools) != 1 {
+		t.Fatalf("tools = %s", body)
+	}
+	for _, member := range []string{"name", "description", "input_schema"} {
+		if _, ok := b.Tools[0][member]; !ok {
+			t.Fatalf("tool lacks %q: %s", member, body)
+		}
+	}
+	if len(b.Tools[0]) != 3 {
+		t.Fatalf("a translated tool carries only name, description and input_schema: %s", body)
+	}
+	if b.ToolChoice.Type != "tool" || b.ToolChoice.Name != "get_weather" {
+		t.Fatalf("tool_choice = %+v", b.ToolChoice)
+	}
 }

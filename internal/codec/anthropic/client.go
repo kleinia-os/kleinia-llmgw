@@ -10,35 +10,20 @@ import (
 	"kleinia.io/llmgw/internal/ir"
 )
 
-// knownRequestFields are the top-level request fields ParseClientRequest
-// consumes. Every other well-formed field (thinking, metadata, ...) is
-// preserved verbatim in req.Raw for same-format upstream pass-through.
-var knownRequestFields = map[string]bool{
-	"model":          true,
-	"system":         true,
-	"messages":       true,
-	"tools":          true,
-	"tool_choice":    true,
-	"max_tokens":     true,
-	"temperature":    true,
-	"top_p":          true,
-	"top_k":          true,
-	"stop_sequences": true,
-	"stream":         true,
-}
-
 // ParseClientRequest decodes an anthropic /v1/messages request body into IR.
-// Malformed JSON and a missing messages array are errors; everything else is
-// tolerated (the upstream does not enforce max_tokens, and neither do we: a missing
-// max_tokens defaults to 4096 instead of failing).
+// Malformed JSON and a missing messages array are errors. A missing
+// max_tokens is not: it defaults to 4096 when the upstream request is built.
+// Top-level fields the IR has no spelling for (thinking, metadata, ...) are
+// ignored here — they only exist for same-protocol forwarding, which does
+// not go through the IR.
 func ParseClientRequest(body []byte) (ir.Request, error) {
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		return ir.Request{}, fmt.Errorf("anthropic: request body is not a JSON object: %w", err)
+	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
+		return ir.Request{}, errors.New("anthropic: request body must be a JSON object")
 	}
 
 	var req ir.Request
-	if raw, ok := fields["model"]; ok {
+	if raw, ok := fields["model"]; ok && string(raw) != "null" {
 		if err := json.Unmarshal(raw, &req.Model); err != nil {
 			return ir.Request{}, errors.New("anthropic: model must be a string")
 		}
@@ -61,9 +46,9 @@ func ParseClientRequest(body []byte) (ir.Request, error) {
 	}
 	var wireMsgs []wireMessage
 	if err := json.Unmarshal(rawMsgs, &wireMsgs); err != nil {
-		return ir.Request{}, fmt.Errorf("anthropic: field messages must be an array: %w", err)
+		return ir.Request{}, errors.New("anthropic: field messages must be an array")
 	}
-	for _, wm := range wireMsgs {
+	for i, wm := range wireMsgs {
 		role := normalizeRole(wm.Role)
 		var toolMsgs []ir.Message
 		var parts []ir.Part
@@ -71,39 +56,47 @@ func ParseClientRequest(body []byte) (ir.Request, error) {
 			parts = []ir.Part{{Type: ir.PartText, Text: s}}
 		} else {
 			var blocks []wireBlock
-			if err := json.Unmarshal(wm.Content, &blocks); err == nil {
-				for _, b := range blocks {
-					switch b.Type {
-					case "text":
-						parts = append(parts, ir.Part{Type: ir.PartText, Text: b.Text})
-					case "thinking":
-						parts = append(parts, ir.Part{Type: ir.PartThinking, Text: b.Thinking})
-					case "image", "image_url":
-						if p, valid := imagePartFromBlock(b); valid {
-							parts = append(parts, p)
-						}
-					case "tool_use":
-						parts = append(parts, ir.Part{
-							Type:         ir.PartToolUse,
-							ToolCallID:   b.ID,
-							ToolName:     b.Name,
-							ToolArgsJSON: compactArgs(b.Input),
-						})
-					case "tool_result":
-						// Tool results leave the user turn as standalone
-						// RoleTool messages (they must lead the next user
-						// message on the wire, which the upstream builder
-						// restores).
-						toolMsgs = append(toolMsgs, ir.Message{
-							Role: ir.RoleTool,
-							Content: []ir.Part{{
-								Type:       ir.PartToolResult,
-								ToolCallID: b.ToolUseID,
-								ToolOutput: toolResultOutput(b.Content),
-								IsError:    b.IsError,
-							}},
-						})
+			if wm.Content == nil || json.Unmarshal(wm.Content, &blocks) != nil {
+				return ir.Request{}, fmt.Errorf("anthropic: messages[%d].content must be a string or an array of blocks", i)
+			}
+			for _, b := range blocks {
+				switch b.Type {
+				case "text":
+					parts = append(parts, ir.Part{Type: ir.PartText, Text: b.Text})
+				case "thinking":
+					parts = append(parts, ir.Part{Type: ir.PartThinking, Text: b.Thinking})
+				case "image", "image_url":
+					if p, valid := imagePartFromBlock(b); valid {
+						parts = append(parts, p)
 					}
+				case "tool_use":
+					parts = append(parts, ir.Part{
+						Type:         ir.PartToolUse,
+						ToolCallID:   b.ID,
+						ToolName:     b.Name,
+						ToolArgsJSON: compactArgs(b.Input),
+					})
+				case "tool_result":
+					for _, t := range toolResultBlockTypes(b.Content) {
+						if t != "text" {
+							addUnsupported(&req, "tool_result content[type="+t+"]")
+						}
+					}
+					// Tool results leave the user turn as standalone
+					// RoleTool messages (they must lead the next user
+					// message on the wire, which the upstream builder
+					// restores).
+					toolMsgs = append(toolMsgs, ir.Message{
+						Role: ir.RoleTool,
+						Content: []ir.Part{{
+							Type:       ir.PartToolResult,
+							ToolCallID: b.ToolUseID,
+							ToolOutput: toolResultOutput(b.Content),
+							IsError:    b.IsError,
+						}},
+					})
+				default:
+					addUnsupported(&req, "content[type="+b.Type+"]")
 				}
 			}
 		}
@@ -116,11 +109,15 @@ func ParseClientRequest(body []byte) (ir.Request, error) {
 	if raw, ok := fields["tools"]; ok && string(raw) != "null" {
 		var wire []wireTool
 		if err := json.Unmarshal(raw, &wire); err != nil {
-			return ir.Request{}, fmt.Errorf("anthropic: field tools must be an array: %w", err)
+			return ir.Request{}, errors.New("anthropic: field tools must be an array")
 		}
 		for _, t := range wire {
+			if t.Type != "" && t.Type != "custom" {
+				addUnsupported(&req, "tools[type="+t.Type+"]")
+				continue
+			}
 			if t.Name == "" {
-				continue // server tools (web_search_*) have no IR spelling
+				continue
 			}
 			req.Tools = append(req.Tools, ir.Tool{
 				Name:           t.Name,
@@ -156,17 +153,23 @@ func ParseClientRequest(body []byte) (ir.Request, error) {
 	if err := decodeOpt(fields, "stream", &req.Stream); err != nil {
 		return ir.Request{}, err
 	}
-
-	for k, v := range fields {
-		if knownRequestFields[k] || len(v) == 0 || string(v) == "null" || !json.Valid(v) {
-			continue
-		}
-		if req.Raw == nil {
-			req.Raw = map[string]json.RawMessage{}
-		}
-		req.Raw[k] = v
+	if raw, ok := fields["mcp_servers"]; ok && string(raw) != "null" && string(raw) != "[]" {
+		addUnsupported(&req, "mcp_servers")
+	}
+	if raw, ok := fields["context_management"]; ok && string(raw) != "null" {
+		addUnsupported(&req, "context_management")
 	}
 	return req, nil
+}
+
+// addUnsupported records a feature the IR cannot express, once per name.
+func addUnsupported(req *ir.Request, what string) {
+	for _, u := range req.Unsupported {
+		if u == what {
+			return
+		}
+	}
+	req.Unsupported = append(req.Unsupported, what)
 }
 
 // wireMessage is one messages[] entry with the content kept raw: content is
@@ -184,7 +187,7 @@ func decodeOpt[T any](fields map[string]json.RawMessage, key string, dst *T) err
 		return nil
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
-		return fmt.Errorf("anthropic: field %s has the wrong type: %w", key, err)
+		return fmt.Errorf("anthropic: field %s has the wrong type", key)
 	}
 	return nil
 }
@@ -307,12 +310,13 @@ type clientMessage struct {
 
 // WriteClientResponse writes a complete non-streaming anthropic message.
 // IR input tokens include the cache-read carve-out, anthropic's do not: the
-// difference lands in cache_read_input_tokens.
+// difference lands in cache_read_input_tokens. A refusal has no block type of
+// its own and is delivered as a text block.
 func WriteClientResponse(w http.ResponseWriter, res ir.Response) error {
 	content := make([]any, 0, len(res.Content))
 	for _, p := range res.Content {
 		switch p.Type {
-		case ir.PartText:
+		case ir.PartText, ir.PartRefusal:
 			content = append(content, textBlock{Type: "text", Text: p.Text})
 		case ir.PartThinking:
 			// the upstream carries no signature on thinking blocks; the field stays
@@ -357,7 +361,7 @@ type errorBody struct {
 }
 
 // WriteClientError writes a non-streaming error in the anthropic envelope,
-// keeping the caller's HTTP status semantics (401/429/400/404/5xx).
+// with the error type derived from the HTTP status the client receives.
 func WriteClientError(w http.ResponseWriter, status int, kind, msg string) error {
 	if status == 0 {
 		status = http.StatusInternalServerError
@@ -376,20 +380,15 @@ func WriteClientError(w http.ResponseWriter, status int, kind, msg string) error
 	return err
 }
 
-// clientErrorType maps a normalized error kind — with the HTTP status as
-// fallback for unrecognized kinds — to the anthropic error type. IR kinds
-// whose anthropic rendering differs from the normalized kind get a message
-// note.
+// clientErrorType derives the anthropic error type from the HTTP status the
+// client receives: the status is what the client acts on, so an upstream
+// credential problem relayed as 502 is an api_error for the client, not an
+// authentication_error. The kind only refines requests that were refused
+// for a reason the client can act on.
 func clientErrorType(status int, kind, msg string) (string, string) {
 	switch kind {
-	case ir.ErrInvalidKey:
-		return "authentication_error", msg
-	case ir.ErrRateLimited, ir.ErrQuota:
-		return "rate_limit_error", msg
 	case ir.ErrContextLength:
 		return "invalid_request_error", "prompt is too long for this model's context window: " + msg
-	case ir.ErrNotFound, "model_not_found":
-		return "not_found_error", msg
 	}
 	switch status {
 	case http.StatusBadRequest:
@@ -400,8 +399,14 @@ func clientErrorType(status int, kind, msg string) (string, string) {
 		return "permission_error", msg
 	case http.StatusNotFound:
 		return "not_found_error", msg
+	case http.StatusRequestTimeout:
+		return "timeout_error", msg
+	case http.StatusRequestEntityTooLarge:
+		return "request_too_large", msg
 	case http.StatusTooManyRequests:
 		return "rate_limit_error", msg
+	case http.StatusServiceUnavailable, 529:
+		return "overloaded_error", msg
 	default:
 		return "api_error", msg
 	}
@@ -412,21 +417,31 @@ func clientErrorType(status int, kind, msg string) (string, string) {
 // ClientStreamEncoder writes anthropic SSE. The constructor only sets
 // headers; message_start is written lazily on the first Emit so a request
 // that fails before any output can still be answered with a plain error.
+//
+// message_delta is written by Close, not when the finish event arrives:
+// OpenAI-protocol upstreams report usage in a chunk after their finish
+// chunk, so writing the delta early would freeze usage at zero.
+//
+// Tool calls are buffered and each block is emitted once its arguments are
+// complete. Anthropic content blocks are strictly sequential (start, deltas,
+// stop), so interleaved argument fragments of parallel tool calls could not
+// be streamed as they arrive.
 type ClientStreamEncoder struct {
-	w         http.ResponseWriter
-	id        string
-	model     string
-	opened    bool
-	closed    bool
+	w      http.ResponseWriter
+	id     string
+	model  string
+	opened bool
+	closed bool
+	// sawError: an error event ended the message; nothing may follow it.
 	sawError  bool
 	blocks    int    // content blocks opened so far
-	openKind  string // "", "text", "thinking", "tool_use"
+	openKind  string // "", "text", "thinking"
 	openIndex int
 
-	usage      ir.Usage
-	haveUsage  bool
-	finish     ir.Finish
-	wroteDelta bool
+	usage     ir.Usage
+	haveUsage bool
+	finish    ir.Finish
+	tools     toolQueue
 }
 
 // NewClientStreamEncoder prepares the SSE response headers. The stream opens
@@ -438,9 +453,10 @@ func NewClientStreamEncoder(w http.ResponseWriter) *ClientStreamEncoder {
 	return &ClientStreamEncoder{w: w, id: newMessageID()}
 }
 
-// Emit writes one IR event in anthropic stream form. Text/thinking/tool
-// fragments are grouped into indexed content blocks; a change of kind closes
-// the current block and opens the next one.
+// Emit writes one IR event in anthropic stream form. Text, thinking and
+// refusal fragments are grouped into indexed content blocks; a change of
+// kind closes the current block and opens the next one. Tool calls are
+// buffered (see the type comment).
 func (e *ClientStreamEncoder) Emit(ev ir.StreamEvent) error {
 	if e.closed {
 		return nil
@@ -454,7 +470,7 @@ func (e *ClientStreamEncoder) Emit(ev ir.StreamEvent) error {
 	switch ev.Kind {
 	case ir.EvStart:
 		return nil
-	case ir.EvTextDelta:
+	case ir.EvTextDelta, ir.EvRefusalDelta:
 		if e.openKind != "text" {
 			if err := e.startBlock(textBlock{Type: "text"}, "text"); err != nil {
 				return err
@@ -477,48 +493,50 @@ func (e *ClientStreamEncoder) Emit(ev ir.StreamEvent) error {
 			Delta: deltaPayload{Type: "thinking_delta", Thinking: ev.Text},
 		})
 	case ir.EvToolStart:
-		if err := e.startBlock(toolUseBlock{
-			Type:  "tool_use",
-			ID:    ev.ToolID,
-			Name:  ev.ToolName,
-			Input: json.RawMessage("{}"),
-		}, "tool_use"); err != nil {
-			return err
-		}
+		e.tools.start(ev.ToolID, ev.ToolName)
 		return nil
 	case ir.EvToolDelta:
-		if e.openKind != "tool_use" {
-			return nil // orphan fragment with no open tool block
+		if t := e.tools.byTool(ev.ToolID); t != nil {
+			t.args.WriteString(ev.Text)
 		}
-		return e.writeSSE("content_block_delta", contentBlockDeltaEvent{
-			Type:  "content_block_delta",
-			Index: e.openIndex,
-			Delta: deltaPayload{Type: "input_json_delta", PartialJSON: ev.Text},
-		})
+		return nil
 	case ir.EvToolEnd:
-		if e.openKind != "tool_use" {
-			return nil
-		}
-		return e.stopBlock()
+		e.tools.end(ev.ToolID)
+		return e.emitReadyTools()
 	case ir.EvUsage:
 		e.usage = ev.Usage
 		e.haveUsage = true
 		return nil
 	case ir.EvFinish:
 		e.finish = ev.Finish
-		return e.writeDelta()
+		return nil
 	case ir.EvError:
 		e.sawError = true
-		etype, msg := clientErrorType(ev.HTTPStatus, ev.ErrCode, ev.ErrMsg)
+		etype, msg := clientErrorType(errorStatus(ev.HTTPStatus), ev.ErrCode, ev.ErrMsg)
+		if err := e.stopBlock(); err != nil {
+			return err
+		}
 		return e.writeSSE("error", errorEnvelope{Type: "error", Error: errorBody{Type: etype, Message: msg}})
-	default:
-		return nil
 	}
+	return nil
 }
 
-// Close terminates the stream: it closes any open content block, writes
-// message_delta (unless EvFinish already did, or the stream errored) and
-// message_stop.
+// errorStatus maps an upstream status carried by an error event to the
+// status the client would have received for it.
+func errorStatus(upstream int) int {
+	switch {
+	case upstream == 0:
+		return http.StatusBadGateway
+	case upstream == http.StatusUnauthorized, upstream == http.StatusForbidden, upstream == http.StatusNotFound:
+		return http.StatusBadGateway
+	}
+	return upstream
+}
+
+// Close terminates the stream: any open block is closed, buffered tool
+// calls are written, then message_delta (finish reason and the final usage)
+// and message_stop. After an error event nothing is written: the error
+// already ended the message for the client.
 func (e *ClientStreamEncoder) Close(finish ir.Finish) error {
 	if e.closed {
 		return nil
@@ -528,19 +546,72 @@ func (e *ClientStreamEncoder) Close(finish ir.Finish) error {
 	}
 	e.closed = true
 	if e.sawError {
-		// The error event already terminated the message for the client.
-		if err := e.stopBlock(); err != nil {
-			return err
-		}
-		return e.writeSSE("message_stop", messageStopEvent{Type: "message_stop"})
+		return nil
 	}
-	if !e.wroteDelta {
-		e.finish = finish
-		if err := e.writeDelta(); err != nil {
+	if err := e.stopBlock(); err != nil {
+		return err
+	}
+	if err := e.emitReadyTools(); err != nil {
+		return err
+	}
+	for _, t := range e.tools.remaining() {
+		if err := e.emitTool(t); err != nil {
 			return err
 		}
+	}
+	e.finish = finish
+	return e.writeFinal()
+}
+
+// writeFinal writes message_delta with the finish reason and the converted
+// usage (zeros when the upstream never reported any — the server decides on
+// fallback estimates for its ledger), then message_stop.
+func (e *ClientStreamEncoder) writeFinal() error {
+	u := wireUsage{}
+	if e.haveUsage {
+		u = usageFromIR(e.usage)
+	}
+	if err := e.writeSSE("message_delta", messageDeltaEvent{
+		Type:  "message_delta",
+		Usage: u,
+		Delta: messageDeltaBody{StopReason: finishFromIR(e.finish), StopSequence: nil},
+	}); err != nil {
+		return err
 	}
 	return e.writeSSE("message_stop", messageStopEvent{Type: "message_stop"})
+}
+
+// emitReadyTools writes every buffered tool call whose arguments are
+// complete, in call order.
+func (e *ClientStreamEncoder) emitReadyTools() error {
+	for _, t := range e.tools.ready() {
+		if err := e.emitTool(t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// emitTool writes one tool call as a complete content block: the block opens
+// with an empty input, the full argument JSON arrives as one
+// input_json_delta, and the block closes.
+func (e *ClientStreamEncoder) emitTool(t *pendingTool) error {
+	args := t.args.String()
+	if args == "" {
+		args = "{}"
+	}
+	if err := e.startBlock(toolUseBlock{Type: "tool_use", ID: t.id, Name: t.name, Input: json.RawMessage("{}")}, "tool_use"); err != nil {
+		return err
+	}
+	if err := e.writeSSE("content_block_delta", contentBlockDeltaEvent{
+		Type:  "content_block_delta",
+		Index: e.openIndex,
+		Delta: deltaPayload{Type: "input_json_delta", PartialJSON: args},
+	}); err != nil {
+		return err
+	}
+	t.done = true
+	return e.stopBlock()
 }
 
 // writeSSE frames one named event, "event: <name>\ndata: <json>\n\n".
@@ -558,6 +629,8 @@ func (e *ClientStreamEncoder) ensureStarted() error {
 		return nil
 	}
 	e.opened = true
+	// The message id doubles as the request id the official API echoes back.
+	e.w.Header().Set("request-id", e.id)
 	return e.writeSSE("message_start", messageStartEvent{
 		Type: "message_start",
 		Message: startMessage{
@@ -566,9 +639,9 @@ func (e *ClientStreamEncoder) ensureStarted() error {
 			Role:    "assistant",
 			Model:   e.model,
 			Content: []any{},
-			// input_tokens is still unknown here (anthropic itself only
-			// sends an estimate at this point); message_delta carries the
-			// authoritative numbers at the end.
+			// Input tokens are not known yet on a translated stream (the
+			// upstream reports usage at its end); message_delta carries the
+			// authoritative numbers.
 			Usage: wireUsage{},
 		},
 	})
@@ -601,26 +674,99 @@ func (e *ClientStreamEncoder) stopBlock() error {
 	})
 }
 
-// writeDelta closes the open block and writes message_delta with the finish
-// reason and the converted usage (zeros when the upstream never reported
-// any — the server decides on fallback estimates).
-func (e *ClientStreamEncoder) writeDelta() error {
-	if e.wroteDelta {
-		return nil
-	}
-	if err := e.stopBlock(); err != nil {
+// WriteClientStreamError ends an in-flight client stream with the protocol's
+// own error event. It is used when the stream bytes come from the upstream
+// verbatim and the gateway itself has something to report (a truncated
+// stream, a lost connection); nothing may follow it.
+func WriteClientStreamError(w http.ResponseWriter, status int, kind, msg string) error {
+	etype, message := clientErrorType(status, kind, msg)
+	body, err := json.Marshal(errorEnvelope{Type: "error", Error: errorBody{Type: etype, Message: message}})
+	if err != nil {
 		return err
 	}
-	e.wroteDelta = true
-	u := wireUsage{}
-	if e.haveUsage {
-		u = usageFromIR(e.usage)
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, err = fmt.Fprintf(w, "event: error\ndata: %s\n\n", body)
+	return err
+}
+
+// ---- tool call buffering ----
+
+// pendingTool is a tool call whose content block has not been written yet.
+type pendingTool struct {
+	id, name string
+	args     strings.Builder
+	closed   bool // arguments complete (tool end seen)
+	done     bool // content block written
+}
+
+// toolQueue buffers tool calls in arrival order. Fragments are routed by
+// tool id so interleaved parallel calls never mix their arguments.
+type toolQueue struct {
+	order []*pendingTool
+}
+
+func (q *toolQueue) start(id, name string) *pendingTool {
+	if id == "" {
+		id = newToolUseID()
 	}
-	return e.writeSSE("message_delta", messageDeltaEvent{
-		Type:  "message_delta",
-		Usage: u,
-		Delta: messageDeltaBody{StopReason: finishFromIR(e.finish), StopSequence: nil},
-	})
+	t := &pendingTool{id: id, name: name}
+	q.order = append(q.order, t)
+	return t
+}
+
+// byTool finds the tool call an event belongs to: by id, and when the event
+// carries none, the single call still collecting arguments.
+func (q *toolQueue) byTool(id string) *pendingTool {
+	if id != "" {
+		for _, t := range q.order {
+			if t.id == id && !t.done {
+				return t
+			}
+		}
+		return nil
+	}
+	var open *pendingTool
+	for _, t := range q.order {
+		if !t.closed && !t.done {
+			if open != nil {
+				return nil // ambiguous: several calls are collecting
+			}
+			open = t
+		}
+	}
+	return open
+}
+
+func (q *toolQueue) end(id string) {
+	if t := q.byTool(id); t != nil {
+		t.closed = true
+	}
+}
+
+// ready returns the tool calls at the head of the queue whose arguments are
+// complete; blocks are written in call order, so a later complete call waits
+// for an earlier unfinished one.
+func (q *toolQueue) ready() []*pendingTool {
+	var out []*pendingTool
+	for _, t := range q.order {
+		if t.done || !t.closed {
+			break
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// remaining returns every tool call whose block has not been written, in
+// call order, finished or not.
+func (q *toolQueue) remaining() []*pendingTool {
+	var out []*pendingTool
+	for _, t := range q.order {
+		if !t.done {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // ---- stream wire event shapes ----

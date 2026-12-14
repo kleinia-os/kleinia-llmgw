@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"kleinia.io/llmgw/internal/ir"
@@ -38,8 +39,8 @@ func TestParseClientRequestPlain(t *testing.T) {
 	if req.Stream {
 		t.Fatal("stream should be false")
 	}
-	if len(req.Tools) != 0 || req.ToolChoice != nil || len(req.Raw) != 0 {
-		t.Fatalf("tools/tool_choice/raw should be empty: %+v", req)
+	if len(req.Tools) != 0 || req.ToolChoice != nil || len(req.Unsupported) != 0 {
+		t.Fatalf("tools/tool_choice/unsupported should be empty: %+v", req)
 	}
 }
 
@@ -103,6 +104,9 @@ func TestParseClientRequestToolsRoundtrip(t *testing.T) {
 		req.Tools[0].Description != "查询指定城市的当前天气" {
 		t.Fatalf("tools = %+v", req.Tools)
 	}
+	if req.Tools[0].Strict != nil {
+		t.Fatalf("strict not sent must stay unset: %+v", req.Tools[0].Strict)
+	}
 	var schema map[string]any
 	if err := json.Unmarshal(req.Tools[0].ParametersJSON, &schema); err != nil {
 		t.Fatalf("parameters not valid JSON: %v", err)
@@ -162,30 +166,256 @@ func TestParseClientRequestReplaysGoldenOutput(t *testing.T) {
 	}
 }
 
-func TestParseClientRequestUnknownFieldsToRaw(t *testing.T) {
+// Each tool call keeps its own step: a function_call_output ends the turn its
+// call belongs to, so the next call opens a new assistant turn instead of
+// joining the previous one.
+func TestParseClientRequestMultiStepToolCalls(t *testing.T) {
+	t.Run("sequential steps", func(t *testing.T) {
+		body := `{"model":"m","input":[
+		  {"role":"user","content":"two steps"},
+		  {"type":"function_call","call_id":"c1","name":"first","arguments":"{\"n\":1}"},
+		  {"type":"function_call_output","call_id":"c1","output":"r1"},
+		  {"type":"function_call","call_id":"c2","name":"second","arguments":"{\"n\":2}"},
+		  {"type":"function_call_output","call_id":"c2","output":"r2"}]}`
+		req, err := ParseClientRequest([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []ir.Message{
+			{Role: ir.RoleUser, Content: []ir.Part{{Type: ir.PartText, Text: "two steps"}}},
+			{Role: ir.RoleAssistant, Content: []ir.Part{
+				{Type: ir.PartToolUse, ToolCallID: "c1", ToolName: "first", ToolArgsJSON: `{"n":1}`}}},
+			{Role: ir.RoleTool, Content: []ir.Part{
+				{Type: ir.PartToolResult, ToolCallID: "c1", ToolOutput: "r1"}}},
+			{Role: ir.RoleAssistant, Content: []ir.Part{
+				{Type: ir.PartToolUse, ToolCallID: "c2", ToolName: "second", ToolArgsJSON: `{"n":2}`}}},
+			{Role: ir.RoleTool, Content: []ir.Part{
+				{Type: ir.PartToolResult, ToolCallID: "c2", ToolOutput: "r2"}}},
+		}
+		if !reflect.DeepEqual(req.Messages, want) {
+			t.Fatalf("messages mismatch:\n got %+v\nwant %+v", req.Messages, want)
+		}
+	})
+
+	t.Run("parallel calls share a turn, reasoning attaches to the step it precedes", func(t *testing.T) {
+		body := `{"model":"m","input":[
+		  {"role":"user","content":"go"},
+		  {"type":"reasoning","summary":[{"type":"summary_text","text":"plan a and b."}]},
+		  {"type":"function_call","call_id":"a","name":"fa","arguments":"{}"},
+		  {"type":"function_call","call_id":"b","name":"fb","arguments":"{}"},
+		  {"type":"function_call_output","call_id":"a","output":"ra"},
+		  {"type":"function_call_output","call_id":"b","output":"rb"},
+		  {"type":"reasoning","summary":[{"type":"summary_text","text":"now conclude."}]},
+		  {"type":"function_call","call_id":"c","name":"fc","arguments":"{}"},
+		  {"type":"function_call_output","call_id":"c","output":"rc"},
+		  {"role":"user","content":"thanks"}]}`
+		req, err := ParseClientRequest([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []ir.Message{
+			{Role: ir.RoleUser, Content: []ir.Part{{Type: ir.PartText, Text: "go"}}},
+			{Role: ir.RoleAssistant, Content: []ir.Part{
+				{Type: ir.PartThinking, Text: "plan a and b."},
+				{Type: ir.PartToolUse, ToolCallID: "a", ToolName: "fa", ToolArgsJSON: "{}"},
+				{Type: ir.PartToolUse, ToolCallID: "b", ToolName: "fb", ToolArgsJSON: "{}"},
+			}},
+			{Role: ir.RoleTool, Content: []ir.Part{{Type: ir.PartToolResult, ToolCallID: "a", ToolOutput: "ra"}}},
+			{Role: ir.RoleTool, Content: []ir.Part{{Type: ir.PartToolResult, ToolCallID: "b", ToolOutput: "rb"}}},
+			{Role: ir.RoleAssistant, Content: []ir.Part{
+				{Type: ir.PartThinking, Text: "now conclude."},
+				{Type: ir.PartToolUse, ToolCallID: "c", ToolName: "fc", ToolArgsJSON: "{}"},
+			}},
+			{Role: ir.RoleTool, Content: []ir.Part{{Type: ir.PartToolResult, ToolCallID: "c", ToolOutput: "rc"}}},
+			{Role: ir.RoleUser, Content: []ir.Part{{Type: ir.PartText, Text: "thanks"}}},
+		}
+		if !reflect.DeepEqual(req.Messages, want) {
+			t.Fatalf("messages mismatch:\n got %+v\nwant %+v", req.Messages, want)
+		}
+	})
+
+	t.Run("assistant text followed by its call stays one turn", func(t *testing.T) {
+		body := `{"model":"m","input":[
+		  {"type":"message","role":"assistant","content":[{"type":"output_text","text":"let me look"}]},
+		  {"type":"function_call","call_id":"c1","name":"first","arguments":"{}"},
+		  {"type":"function_call_output","call_id":"c1","output":"r1"},
+		  {"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`
+		req, err := ParseClientRequest([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []ir.Message{
+			{Role: ir.RoleAssistant, Content: []ir.Part{
+				{Type: ir.PartText, Text: "let me look"},
+				{Type: ir.PartToolUse, ToolCallID: "c1", ToolName: "first", ToolArgsJSON: "{}"},
+			}},
+			{Role: ir.RoleTool, Content: []ir.Part{{Type: ir.PartToolResult, ToolCallID: "c1", ToolOutput: "r1"}}},
+			{Role: ir.RoleAssistant, Content: []ir.Part{{Type: ir.PartText, Text: "done"}}},
+		}
+		if !reflect.DeepEqual(req.Messages, want) {
+			t.Fatalf("messages mismatch:\n got %+v\nwant %+v", req.Messages, want)
+		}
+	})
+}
+
+// Unknown top-level hints are neither stored nor rejected; the ones the IR
+// can express are translated, the ones it cannot are listed in Unsupported.
+func TestParseClientRequestIgnoresUnknownHints(t *testing.T) {
 	body := `{"model":"m","input":"hi","store":false,"metadata":{"a":"b"},
-	          "reasoning":{"effort":"low"},"previous_response_id":"resp_x",
-	          "parallel_tool_calls":true,"text":{"format":{"type":"json_object"}}}`
+	          "truncation":"auto","service_tier":"priority","safety_identifier":"user-1",
+	          "prompt_cache_key":"k","prompt_cache_retention":"24h","parallel_tool_calls":true,
+	          "max_tool_calls":3,"include":["reasoning.encrypted_content"],
+	          "reasoning":{"effort":"low","summary":"auto"},
+	          "text":{"format":{"type":"json_object"},"verbosity":"low"},
+	          "previous_response_id":"resp_x"}`
 	req, err := ParseClientRequest([]byte(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{
-		"store":                "false",
-		"metadata":             `{"a":"b"}`,
-		"reasoning":            `{"effort":"low"}`,
-		"previous_response_id": `"resp_x"`,
-		"parallel_tool_calls":  "true",
-		"text":                 `{"format":{"type":"json_object"}}`,
+	if req.Sampling.ReasoningEffort != "low" {
+		t.Fatalf("reasoning effort = %q", req.Sampling.ReasoningEffort)
 	}
-	if len(req.Raw) != len(want) {
-		t.Fatalf("raw = %v", req.Raw)
+	if rf := req.ResponseFormat; rf == nil || rf.Type != "json_object" || rf.Name != "" || rf.Strict != nil || rf.Schema != nil {
+		t.Fatalf("response format = %+v, want a bare json_object", rf)
 	}
-	for k, v := range want {
-		if string(req.Raw[k]) != v {
-			t.Fatalf("raw[%s] = %s, want %s", k, req.Raw[k], v)
+	if want := []string{"previous_response_id"}; !reflect.DeepEqual(req.Unsupported, want) {
+		t.Fatalf("unsupported = %v, want %v", req.Unsupported, want)
+	}
+	if len(req.Messages) != 1 {
+		t.Fatalf("messages = %+v", req.Messages)
+	}
+}
+
+func TestParseClientRequestTextFormat(t *testing.T) {
+	schema := `{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}`
+	req, err := ParseClientRequest([]byte(`{"model":"m","input":"hi","text":{"verbosity":"medium","format":{
+	  "type":"json_schema","name":"weather","strict":true,"schema":` + schema + `}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rf := req.ResponseFormat
+	if rf == nil || rf.Type != "json_schema" || rf.Name != "weather" || rf.Strict == nil || !*rf.Strict {
+		t.Fatalf("response format = %+v", rf)
+	}
+	if string(rf.Schema) != schema {
+		t.Fatalf("schema = %s, want the client's object verbatim", rf.Schema)
+	}
+
+	req, err = ParseClientRequest([]byte(`{"model":"m","input":"hi","text":{"format":{"type":"json_schema","name":"n","schema":{}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rf := req.ResponseFormat; rf == nil || rf.Strict != nil {
+		t.Fatalf("absent strict must stay unset: %+v", rf)
+	}
+
+	req, err = ParseClientRequest([]byte(`{"model":"m","input":"hi","text":{"format":{"type":"text"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.ResponseFormat != nil {
+		t.Fatalf("type text means no format, got %+v", req.ResponseFormat)
+	}
+
+	// A format type the IR cannot express is neither dropped nor rejected:
+	// it is recorded so cross-protocol translation refuses the request.
+	req, err = ParseClientRequest([]byte(`{"model":"m","input":"hi","text":{"format":{"type":"grammar","grammar":"root ::= ..."}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.ResponseFormat != nil || len(req.Unsupported) != 1 || req.Unsupported[0] != "text.format[type=grammar]" {
+		t.Fatalf("format = %+v, unsupported = %v", req.ResponseFormat, req.Unsupported)
+	}
+}
+
+func TestParseClientRequestReasoningEffortAndStrict(t *testing.T) {
+	body := `{"model":"m","input":"hi","reasoning":{"effort":"high","max_output_tokens":2048},
+	  "tools":[{"type":"function","name":"a","strict":true},
+	           {"type":"function","name":"b","strict":false},
+	           {"type":"function","name":"c"}]}`
+	req, err := ParseClientRequest([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Sampling.ReasoningEffort != "high" {
+		t.Fatalf("reasoning effort = %q", req.Sampling.ReasoningEffort)
+	}
+	if req.Sampling.MaxTokens != 0 {
+		t.Fatalf("reasoning.max_output_tokens is a hint and must not set max_output_tokens: %d", req.Sampling.MaxTokens)
+	}
+	if len(req.Tools) != 3 {
+		t.Fatalf("tools = %+v", req.Tools)
+	}
+	a, b, c := req.Tools[0].Strict, req.Tools[1].Strict, req.Tools[2].Strict
+	if a == nil || !*a {
+		t.Fatalf("tools[0].strict = %v, want true", a)
+	}
+	if b == nil || *b {
+		t.Fatalf("tools[1].strict = %v, want false", b)
+	}
+	if c != nil {
+		t.Fatalf("tools[2].strict = %v, want unset", c)
+	}
+}
+
+func TestParseClientRequestRefusalAndReasoningContent(t *testing.T) {
+	t.Run("refusal content part", func(t *testing.T) {
+		req, err := ParseClientRequest([]byte(`{"model":"m","input":[
+		  {"role":"assistant","content":[
+		    {"type":"output_text","text":"I can't help with"},
+		    {"type":"refusal","refusal":"bypassing safety measures."}]},
+		  {"role":"user","content":"ok"}]}`))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		want := []ir.Message{
+			{Role: ir.RoleAssistant, Content: []ir.Part{
+				{Type: ir.PartText, Text: "I can't help with"},
+				{Type: ir.PartRefusal, Text: "bypassing safety measures."},
+			}},
+			{Role: ir.RoleUser, Content: []ir.Part{{Type: ir.PartText, Text: "ok"}}},
+		}
+		if !reflect.DeepEqual(req.Messages, want) {
+			t.Fatalf("messages mismatch:\n got %+v\nwant %+v", req.Messages, want)
+		}
+	})
+	t.Run("reasoning text under content", func(t *testing.T) {
+		req, err := ParseClientRequest([]byte(`{"model":"m","input":[
+		  {"type":"reasoning","id":"rs_1","summary":[],
+		   "content":[{"type":"reasoning_text","text":"weighing the "},{"type":"reasoning_text","text":"options."}]},
+		  {"role":"user","content":"hi"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(req.Messages) != 2 || req.Messages[0].Role != ir.RoleAssistant ||
+			len(req.Messages[0].Content) != 1 || req.Messages[0].Content[0].Type != ir.PartThinking ||
+			req.Messages[0].Content[0].Text != "weighing the options." {
+			t.Fatalf("messages = %+v", req.Messages)
+		}
+	})
+	t.Run("summary and content are both read", func(t *testing.T) {
+		req, err := ParseClientRequest([]byte(`{"model":"m","input":[
+		  {"type":"reasoning","summary":[{"type":"summary_text","text":"summary."}],
+		   "content":[{"type":"reasoning_text","text":" detail."},{"type":"encrypted_content","encrypted_content":"gAAAA"}]}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(req.Messages) != 1 || len(req.Messages[0].Content) != 1 ||
+			req.Messages[0].Content[0].Text != "summary. detail." {
+			t.Fatalf("messages = %+v", req.Messages)
+		}
+	})
+	t.Run("reasoning item without text opens no turn", func(t *testing.T) {
+		req, err := ParseClientRequest([]byte(`{"model":"m","input":[
+		  {"role":"user","content":"hi"},
+		  {"type":"reasoning","summary":[],"content":[{"type":"encrypted_content","encrypted_content":"gAAAA"}]}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(req.Messages) != 1 || req.Messages[0].Role != ir.RoleUser {
+			t.Fatalf("messages = %+v", req.Messages)
+		}
+	})
 }
 
 func TestParseClientRequestToolChoiceForms(t *testing.T) {
@@ -237,22 +467,9 @@ func TestParseClientRequestImageAndRoles(t *testing.T) {
 	}
 }
 
-func TestParseClientRequestUnknownItemsSkipped(t *testing.T) {
-	body := `{"model":"m","input":[
-	  {"type":"web_search_call","id":"ws_1"},
-	  {"role":"user","content":"hi"}]}`
-	req, err := ParseClientRequest([]byte(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(req.Messages) != 1 || req.Messages[0].Role != ir.RoleUser {
-		t.Fatalf("messages = %+v", req.Messages)
-	}
-}
-
+// Official-API array form of function_call_output, and the chat-style
+// image_url object — both accepted defensively.
 func TestParseClientRequestLenientForms(t *testing.T) {
-	// Official-API array form of function_call_output, and the chat-style
-	// image_url object — both accepted defensively.
 	body := `{"model":"m","input":[
 	  {"type":"function_call_output","call_id":"c1",
 	   "output":[{"type":"output_text","text":"部分一"},{"type":"output_text","text":"部分二"}]},
@@ -271,26 +488,139 @@ func TestParseClientRequestLenientForms(t *testing.T) {
 	}
 }
 
+// Features the IR cannot express are recorded as descriptors instead of
+// being dropped or rejected; the descriptor order follows the request's
+// structure and duplicates are listed once.
+func TestParseClientRequestUnsupportedDescriptors(t *testing.T) {
+	t.Run("all descriptors", func(t *testing.T) {
+		body := `{"model":"m","previous_response_id":"resp_1","background":true,"top_logprobs":5,
+		  "tools":[{"type":"function","name":"lookup"},
+		           {"type":"web_search_preview"},
+		           {"type":"mcp","server_label":"deepwiki"}],
+		  "input":[
+		    {"type":"item_reference","id":"rs_1"},
+		    {"type":"item_reference","id":"msg_1"},
+		    {"type":"web_search_call","id":"ws_1"},
+		    {"type":"computer_call","id":"cu_1","call_id":"c9","action":{}},
+		    {"role":"user","content":[
+		      {"type":"input_text","text":"see attached"},
+		      {"type":"input_file","file_data":"data:application/pdf;base64,AAA"},
+		      {"type":"input_audio","input_audio":{"data":"AAA","format":"wav"}},
+		      {"type":"input_image","image_url":"https://example.com/a.png"}]},
+		    {"type":"mcp_approval_response","approval_request_id":"mcr_1"},
+		    {"role":"user","content":"thanks"}]}`
+		req, err := ParseClientRequest([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{
+			"input[type=item_reference]",
+			"input[type=web_search_call]",
+			"input[type=computer_call]",
+			"content[type=input_file]",
+			"content[type=input_audio]",
+			"input[type=mcp_approval_response]",
+			"tools[type=web_search_preview]",
+			"tools[type=mcp]",
+			"logprobs",
+			"background mode",
+			"previous_response_id",
+		}
+		if !reflect.DeepEqual(req.Unsupported, want) {
+			t.Fatalf("unsupported mismatch:\n got %v\nwant %v", req.Unsupported, want)
+		}
+		// Expressible siblings survive next to the skipped items.
+		if len(req.Tools) != 1 || req.Tools[0].Name != "lookup" {
+			t.Fatalf("tools = %+v", req.Tools)
+		}
+		if !req.Logprobs {
+			t.Fatal("top_logprobs must set Logprobs")
+		}
+		if len(req.Messages) != 2 || req.Messages[0].Content[0].Text != "see attached" ||
+			req.Messages[0].Content[1].Type != ir.PartImage {
+			t.Fatalf("messages = %+v", req.Messages)
+		}
+	})
+
+	t.Run("features that are off or absent record nothing", func(t *testing.T) {
+		req, err := ParseClientRequest([]byte(`{"model":"m","input":"hi","background":false,
+		  "top_logprobs":0,"previous_response_id":"","top_p":0.9}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(req.Unsupported) != 0 || req.Logprobs {
+			t.Fatalf("unsupported = %v, logprobs = %v", req.Unsupported, req.Logprobs)
+		}
+	})
+}
+
 func TestParseClientRequestErrors(t *testing.T) {
-	cases := []string{
-		`{`,
-		`[]`,
-		`{"model":"m"}`,
-		`{"model":"m","input":null}`,
-		`{"model":"m","input":123}`,
-		`{"model":"m","input":"hi","temperature":"hot"}`,
-		`{"model":"m","input":"hi","tools":[{"type":"web_search"}]}`,
-		`{"model":"m","input":"hi","tools":[{"type":"function","description":"no name"}]}`,
-		`{"model":"m","input":"hi","tool_choice":"sometimes"}`,
-		`{"model":"m","input":"hi","tool_choice":{"type":"web_search"}}`,
-		`{"model":"m","input":[{"role":"wizard","content":"x"}]}`,
-		`{"model":"m","input":[{"type":"function_call","name":"f"}]}`,
-		`{"model":"m","input":[{"type":"function_call_output","output":"x"}]}`,
-		`{"model":"m","input":[{"type":"message","role":"user","content":42}]}`,
+	cases := []struct {
+		body string
+		want string // a fragment the message must carry
+	}{
+		{`{`, "invalid JSON body"},
+		{``, "invalid JSON body"},
+		{`[]`, "must be a JSON object"},
+		{`"hi"`, "must be a JSON object"},
+		{`null`, "must be a JSON object"},
+		{`{"model":"m"}`, "field input is required"},
+		{`{"model":"m","input":null}`, "field input is required"},
+		{`{"model":"m","input":123}`, "field input must be a string or an array of items"},
+		{`{"model":5,"input":"hi"}`, "field model must be a string"},
+		{`{"model":"m","input":"hi","temperature":"hot"}`, "field temperature must be a number"},
+		{`{"model":"m","input":"hi","top_p":[1]}`, "field top_p must be a number"},
+		{`{"model":"m","input":"hi","max_output_tokens":1.5}`, "field max_output_tokens must be an integer"},
+		{`{"model":"m","input":"hi","stream":"yes"}`, "field stream must be a boolean"},
+		{`{"model":"m","input":"hi","instructions":[]}`, "field instructions must be a string"},
+		{`{"model":"m","input":"hi","tools":{"type":"function"}}`, "field tools must be an array"},
+		{`{"model":"m","input":"hi","tools":[{"type":"function","name":7}]}`, "field tools[0].name must be a string"},
+		{`{"model":"m","input":"hi","tools":[{"type":"function","name":"f","strict":"yes"}]}`, "field tools[0].strict must be a boolean"},
+		{`{"model":"m","input":"hi","tools":[{"type":"function","description":"no name"}]}`, "field tools[0].name is required"},
+		{`{"model":"m","input":"hi","tool_choice":"sometimes"}`, "field tool_choice must be"},
+		{`{"model":"m","input":"hi","tool_choice":{"type":"web_search"}}`, "field tool_choice must be"},
+		{`{"model":"m","input":"hi","tool_choice":5}`, "field tool_choice must be a string or an object"},
+		{`{"model":"m","input":"hi","reasoning":{"effort":3}}`, "field reasoning.effort must be a string"},
+		{`{"model":"m","input":"hi","reasoning":"high"}`, "field reasoning must be an object"},
+		{`{"model":"m","input":"hi","text":{"format":{"name":"n"}}}`, `field text.format.type must be "text", "json_object" or "json_schema"`},
+		{`{"model":"m","input":"hi","text":{"format":{"type":"json_schema","schema":{}}}}`, "field text.format.name is required"},
+		{`{"model":"m","input":"hi","text":{"format":{"type":"json_schema","name":"n"}}}`, "field text.format.schema is required"},
+		{`{"model":"m","input":"hi","text":"plain"}`, "field text must be an object"},
+		{`{"model":"m","input":"hi","top_logprobs":"5"}`, "field top_logprobs must be an integer"},
+		{`{"model":"m","input":"hi","top_logprobs":-1}`, "field top_logprobs must not be negative"},
+		{`{"model":"m","input":"hi","background":"yes"}`, "field background must be a boolean"},
+		{`{"model":"m","input":"hi","previous_response_id":42}`, "field previous_response_id must be a string"},
+		{`{"model":"m","input":["plain string"]}`, "field input[0] must be an object"},
+		{`{"model":"m","input":[{"role":"wizard","content":"x"}]}`, `field input[0].role must be "user", "assistant", "system" or "developer"`},
+		{`{"model":"m","input":[{"type":"message","role":"user","content":42}]}`, "field input[0].content must be a string or an array of parts"},
+		{`{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":1}]}]}`, "field input[0].content[0].text must be a string"},
+		{`{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":5}]}]}`, "field input[0].content[0].image_url must be a string"},
+		{`{"model":"m","input":[{"type":"function_call","name":"f"}]}`, "function_call item input[0] requires call_id and name"},
+		{`{"model":"m","input":[{"role":"user","content":"x"},{"type":"function_call","name":"f","arguments":{"a":1}}]}`, "input[1].arguments must be a string"},
+		{`{"model":"m","input":[{"type":"function_call_output","call_id":"c","output":5}]}`, "input[0].output must be a string or an array of parts"},
+		{`{"model":"m","input":[{"type":"function_call_output","call_id":"c","output":[{"type":"output_text","text":5}]}]}`, "input[0].output[0].text must be a string"},
+		{`{"model":"m","input":[{"type":"reasoning","summary":"x"}]}`, "input[0].summary must be an array"},
+		{`{"model":"m","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":true}]}]}`, "input[0].summary[0].text must be a string"},
+		{`{"model":"m","input":[{"type":"reasoning","content":"thinking"}]}`, "input[0].content must be an array"},
 	}
-	for _, body := range cases {
-		if _, err := ParseClientRequest([]byte(body)); err == nil {
-			t.Fatalf("ParseClientRequest(%s) succeeded, want error", body)
+	// Fragments encoding/json or the Go type system would leak into messages.
+	goLeakage := []string{"json:", "cannot unmarshal", "Go value", "Go struct", "float64", "int64", "interface", "*ir.", "[]", "map["}
+	for _, tc := range cases {
+		_, err := ParseClientRequest([]byte(tc.body))
+		if err == nil {
+			t.Fatalf("ParseClientRequest(%s) succeeded, want error", tc.body)
+		}
+		msg := err.Error()
+		if !strings.HasPrefix(msg, "responses: ") {
+			t.Fatalf("ParseClientRequest(%s) = %q, want the responses: prefix", tc.body, msg)
+		}
+		if !strings.Contains(msg, tc.want) {
+			t.Fatalf("ParseClientRequest(%s) = %q, want it to contain %q", tc.body, msg, tc.want)
+		}
+		for _, leak := range goLeakage {
+			if strings.Contains(msg, leak) {
+				t.Fatalf("ParseClientRequest(%s) = %q leaks %q", tc.body, msg, leak)
+			}
 		}
 	}
 }

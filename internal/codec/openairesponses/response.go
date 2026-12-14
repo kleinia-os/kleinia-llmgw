@@ -26,6 +26,17 @@ func textPart(text string) outputTextPart {
 	return outputTextPart{Type: "output_text", Text: text, Annotations: []any{}, Logprobs: []any{}}
 }
 
+// refusalPart is a refusal content part of an assistant message; the refusal
+// text travels in the "refusal" member, not "text".
+type refusalPart struct {
+	Type    string `json:"type"` // "refusal"
+	Refusal string `json:"refusal"`
+}
+
+func refusalContent(text string) refusalPart {
+	return refusalPart{Type: "refusal", Refusal: text}
+}
+
 type reasoningItem struct {
 	ID      string        `json:"id"`
 	Type    string        `json:"type"` // "reasoning"
@@ -33,11 +44,11 @@ type reasoningItem struct {
 }
 
 type messageItem struct {
-	ID      string           `json:"id"`
-	Type    string           `json:"type"` // "message"
-	Role    string           `json:"role"` // "assistant"
-	Status  string           `json:"status"`
-	Content []outputTextPart `json:"content"`
+	ID      string `json:"id"`
+	Type    string `json:"type"` // "message"
+	Role    string `json:"role"` // "assistant"
+	Status  string `json:"status"`
+	Content []any  `json:"content"` // outputTextPart and refusalPart, in output order
 }
 
 type functionCallItem struct {
@@ -53,14 +64,32 @@ type incompleteDetails struct {
 	Reason string `json:"reason"`
 }
 
-type usageObj struct {
-	InputTokens  int64 `json:"input_tokens"`
-	OutputTokens int64 `json:"output_tokens"`
-	TotalTokens  int64 `json:"total_tokens"`
+type usageInputDetails struct {
+	CachedTokens int64 `json:"cached_tokens"`
 }
 
+type usageOutputDetails struct {
+	ReasoningTokens int64 `json:"reasoning_tokens"`
+}
+
+type usageObj struct {
+	InputTokens         int64              `json:"input_tokens"`
+	InputTokensDetails  usageInputDetails  `json:"input_tokens_details"`
+	OutputTokens        int64              `json:"output_tokens"`
+	OutputTokensDetails usageOutputDetails `json:"output_tokens_details"`
+	TotalTokens         int64              `json:"total_tokens"`
+}
+
+// usageOf renders IR usage in the wire shape, including the token breakdowns
+// (cached input tokens, reasoning output tokens).
 func usageOf(u ir.Usage) *usageObj {
-	return &usageObj{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, TotalTokens: u.Total()}
+	return &usageObj{
+		InputTokens:         u.InputTokens,
+		InputTokensDetails:  usageInputDetails{CachedTokens: u.CacheReadTokens},
+		OutputTokens:        u.OutputTokens,
+		OutputTokensDetails: usageOutputDetails{ReasoningTokens: u.ReasoningTokens},
+		TotalTokens:         u.Total(),
+	}
 }
 
 // responseEnvelope is the response object embedded in every non-streaming
@@ -73,7 +102,7 @@ type responseEnvelope struct {
 	Object            string             `json:"object"`
 	CreatedAt         int64              `json:"created_at"`
 	Status            string             `json:"status"`
-	Error             any                `json:"error"`
+	Error             *responseError     `json:"error"`
 	IncompleteDetails *incompleteDetails `json:"incomplete_details"`
 	Instructions      any                `json:"instructions"`
 	Metadata          map[string]any     `json:"metadata"`
@@ -97,10 +126,12 @@ func newResponseEnvelope(id, model, status string) *responseEnvelope {
 }
 
 // buildOutputItems converts assistant-side IR parts into output items in the
-// canonical order: reasoning first, then function_calls, then messages
-// (tool calls must precede the text message; Codex relies on this).
+// canonical order: reasoning first, then function_calls, then one message
+// item (tool calls must precede the text message; Codex relies on this). The
+// text and refusal parts become the ordered content parts of that message.
 func buildOutputItems(parts []ir.Part) []any {
 	var think, calls, texts []any
+	var msg *messageItem
 	for _, p := range parts {
 		switch p.Type {
 		case ir.PartThinking:
@@ -113,11 +144,19 @@ func buildOutputItems(parts []ir.Part) []any {
 				ID: randID("fc"), Type: "function_call", CallID: p.ToolCallID,
 				Name: p.ToolName, Arguments: p.ToolArgsJSON, Status: "completed",
 			})
-		case ir.PartText:
-			texts = append(texts, &messageItem{
-				ID: randID("msg"), Type: "message", Role: "assistant", Status: "completed",
-				Content: []outputTextPart{textPart(p.Text)},
-			})
+		case ir.PartText, ir.PartRefusal:
+			if msg == nil {
+				msg = &messageItem{
+					ID: randID("msg"), Type: "message", Role: "assistant", Status: "completed",
+					Content: []any{},
+				}
+				texts = append(texts, msg)
+			}
+			if p.Type == ir.PartRefusal {
+				msg.Content = append(msg.Content, refusalContent(p.Text))
+			} else {
+				msg.Content = append(msg.Content, textPart(p.Text))
+			}
 		default:
 			// PartImage / PartToolResult never appear on the assistant side.
 		}

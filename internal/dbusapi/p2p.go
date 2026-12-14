@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -32,14 +33,13 @@ func (g *Gateway) serveP2P(ctx context.Context) error {
 			return fmt.Errorf("dbusapi: create socket dir %s: %w", dir, err)
 		}
 	}
-	ln, err := net.Listen("unix", g.opts.P2PPath)
+	ln, err := listenUnixOwnerOnly(g.opts.P2PPath)
 	if err != nil {
 		return fmt.Errorf("dbusapi: listen p2p %s: %w", g.opts.P2PPath, err)
 	}
-	// The socket is the trust boundary (p2p skips polkit): owner-only.
-	_ = os.Chmod(g.opts.P2PPath, 0o600)
 	defer os.Remove(g.opts.P2PPath)
 	defer g.closeConns()
+	g.transportUp()
 	go func() {
 		<-ctx.Done()
 		ln.Close()
@@ -61,6 +61,36 @@ func (g *Gateway) serveP2P(ctx context.Context) error {
 		}
 		go g.serveP2PConn(uc)
 	}
+}
+
+// p2pSocketUmask is the file-creation mask the p2p socket node is bound
+// under: the kernel gives a new socket node 0777 with the umask removed,
+// so 0777 &^ 0177 leaves 0600 — readable and writable by the owner only.
+const p2pSocketUmask = 0o177
+
+// listenUnixOwnerOnly binds a stream socket at path whose node is accessible
+// by its owner only from the moment it exists. The socket is the trust
+// boundary in p2p mode (that mode skips polkit), and its node is visible to
+// other users from the moment it is bound, so tightening the mode afterwards
+// with chmod leaves a window in which another user can connect. The only
+// way to set the mode at creation is the process umask: it is narrowed to
+// p2pSocketUmask for the bind and restored right after. The umask is
+// process-wide, but the window covers only the bind and the temporary mask
+// only ever removes permission bits, so a file another goroutine creates
+// meanwhile ends up at most more restrictive than asked for.
+func listenUnixOwnerOnly(path string) (*net.UnixListener, error) {
+	prev := syscall.Umask(p2pSocketUmask)
+	ln, err := net.Listen("unix", path)
+	syscall.Umask(prev)
+	if err != nil {
+		return nil, err
+	}
+	uln, ok := ln.(*net.UnixListener)
+	if !ok {
+		ln.Close()
+		return nil, fmt.Errorf("unix listener at %s has unexpected type %T", path, ln)
+	}
+	return uln, nil
 }
 
 // p2pConn is one accepted peer. br feeds both the handshake and the message

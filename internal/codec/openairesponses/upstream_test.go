@@ -26,9 +26,10 @@ func readTestdata(t *testing.T, name string) string {
 
 // ---- BuildUpstreamRequest ----
 
-// The full circle: a Responses client request (the round-trip form the upstream
-// accepted verbatim, plus store/reasoning extras) parses into IR and rebuilds
-// as an upstream /responses request.
+// A Responses client request parses into IR and rebuilds as an upstream
+// /responses request. Only what the IR carries is sent: reasoning.effort is
+// translated, the store hint is dropped on this path (same-protocol
+// forwarding carries the original body instead).
 const upstreamRoundtripClientBody = `{
   "model": "alias-ds",
   "instructions": "你是天气助手",
@@ -85,14 +86,13 @@ func TestBuildUpstreamRequestRoundtrip(t *testing.T) {
 		Temperature     *float64          `json:"temperature"`
 		ToolChoice      string            `json:"tool_choice"`
 		Stream          bool              `json:"stream"`
+		Reasoning       json.RawMessage   `json:"reasoning"`
 		Tools           []struct {
 			Type        string          `json:"type"`
 			Name        string          `json:"name"`
 			Description string          `json:"description"`
 			Parameters  json.RawMessage `json:"parameters"`
 		} `json:"tools"`
-		Store     *bool           `json:"store"`
-		Reasoning json.RawMessage `json:"reasoning"`
 	}
 	if err := json.Unmarshal(body, &b); err != nil {
 		t.Fatalf("body: %v\n%s", err, body)
@@ -164,17 +164,17 @@ func TestBuildUpstreamRequestRoundtrip(t *testing.T) {
 	if err := json.Unmarshal(b.Tools[0].Parameters, &schema); err != nil || schema.Type != "object" {
 		t.Fatalf("parameters = %s", b.Tools[0].Parameters)
 	}
-	// same-format extras pass through
-	if b.Store == nil || *b.Store {
-		t.Fatalf("store passthrough = %v", b.Store)
-	}
+	// reasoning.effort is translated from the IR
 	if string(b.Reasoning) != `{"effort":"low"}` {
-		t.Fatalf("reasoning passthrough = %s", b.Reasoning)
+		t.Fatalf("reasoning = %s", b.Reasoning)
+	}
+	if strings.Contains(string(body), `"store"`) {
+		t.Fatalf("the store hint has no IR spelling and must not be sent: %s", body)
 	}
 }
 
 func TestBuildUpstreamRequestDirectIR(t *testing.T) {
-	temp := 0.7
+	temp, strict := 0.7, true
 	req := ir.Request{
 		Messages: []ir.Message{
 			{Role: ir.RoleSystem, Content: []ir.Part{{Type: ir.PartText, Text: "第一条系统"}}},
@@ -185,7 +185,8 @@ func TestBuildUpstreamRequestDirectIR(t *testing.T) {
 			}},
 			{Role: ir.RoleAssistant, Content: []ir.Part{
 				{Type: ir.PartThinking, Text: "思考不回传"},
-				{Type: ir.PartText, Text: "我来查一下"},
+				{Type: ir.PartText, Text: "我不能"},
+				{Type: ir.PartRefusal, Text: "帮助绕过安全措施。"},
 				{Type: ir.PartToolUse, ToolCallID: "c1", ToolName: "fa", ToolArgsJSON: `{"q":1}`},
 			}},
 			{Role: ir.RoleTool, Content: []ir.Part{
@@ -193,14 +194,15 @@ func TestBuildUpstreamRequestDirectIR(t *testing.T) {
 			}},
 			{Role: ir.RoleAssistant, Content: []ir.Part{{Type: ir.PartText, Text: "结论"}}},
 		},
-		Sampling: ir.Sampling{Temperature: &temp},
-		Raw: map[string]json.RawMessage{
-			"model":             json.RawMessage(`"evil"`),
-			"input":             json.RawMessage(`[]`),
-			"max_output_tokens": json.RawMessage(`1`),
-			"metadata":          json.RawMessage(`{"u":"k"}`),
-			"junk":              json.RawMessage(`null`),
+		Tools: []ir.Tool{
+			{Name: "fa", Description: "d", ParametersJSON: json.RawMessage(`{"type":"object"}`), Strict: &strict},
+			{Name: "fb"},
 		},
+		ToolChoice: &ir.ToolChoice{Type: ir.ToolChoiceNone},
+		ResponseFormat: &ir.ResponseFormat{
+			Type: "json_schema", Name: "out", Strict: &strict, Schema: json.RawMessage(`{"type":"object"}`),
+		},
+		Sampling: ir.Sampling{Temperature: &temp, ReasoningEffort: "medium"},
 	}
 	hreq, err := BuildUpstreamRequest(context.Background(), "https://x/v1", "k", "m", req, true)
 	if err != nil {
@@ -220,15 +222,35 @@ func TestBuildUpstreamRequestDirectIR(t *testing.T) {
 	if _, ok := generic["max_output_tokens"]; ok {
 		t.Fatal("unset max_output_tokens must be omitted (official spec: optional)")
 	}
-	if _, ok := generic["junk"]; ok {
-		t.Fatalf("null raw value leaked: %s", body)
+	if _, ok := generic["text"]; !ok {
+		t.Fatalf("response format missing: %s", body)
 	}
-	if generic["metadata"].(map[string]any)["u"] != "k" {
-		t.Fatalf("metadata passthrough missing: %s", body)
+	wantText := map[string]any{"format": map[string]any{
+		"type": "json_schema", "name": "out", "strict": true, "schema": map[string]any{"type": "object"},
+	}}
+	if got := generic["text"]; !reflect.DeepEqual(got, wantText) {
+		t.Fatalf("text = %v, want %v", got, wantText)
 	}
-	if generic["model"] != "m" || strings.Count(string(body), `"model"`) != 1 ||
-		strings.Count(string(body), `"input"`) != 1 {
-		t.Fatalf("owned field duplicated by passthrough: %s", body)
+	wantReasoning := map[string]any{"effort": "medium"}
+	if got := generic["reasoning"]; !reflect.DeepEqual(got, wantReasoning) {
+		t.Fatalf("reasoning = %v, want %v", got, wantReasoning)
+	}
+	if generic["tool_choice"] != "none" {
+		t.Fatalf("tool_choice = %v, want the string none", generic["tool_choice"])
+	}
+	tools := generic["tools"].([]any)
+	if len(tools) != 2 {
+		t.Fatalf("tools = %v", tools)
+	}
+	if fa := tools[0].(map[string]any); fa["type"] != "function" || fa["name"] != "fa" || fa["strict"] != true {
+		t.Fatalf("tools[0] = %v, want strict true", fa)
+	}
+	fb := tools[1].(map[string]any)
+	if _, ok := fb["strict"]; ok {
+		t.Fatalf("tools[1] = %v, unset strict must be omitted", fb)
+	}
+	if generic["model"] != "m" {
+		t.Fatalf("model = %v", generic["model"])
 	}
 	if v, ok := generic["stream"].(bool); !ok || !v {
 		t.Fatalf("stream flag missing: %s", body)
@@ -252,12 +274,239 @@ func TestBuildUpstreamRequestDirectIR(t *testing.T) {
 		t.Fatalf("user content = %v", userContent)
 	}
 	asst := items[1].(map[string]any)
-	if asst["role"] != "assistant" ||
-		asst["content"].([]any)[0].(map[string]any)["type"] != "output_text" {
+	if asst["role"] != "assistant" {
 		t.Fatalf("assistant message = %v", asst)
+	}
+	// the refusal is a content part of the assistant message, after its text
+	wantContent := []any{
+		map[string]any{"type": "output_text", "text": "我不能"},
+		map[string]any{"type": "refusal", "refusal": "帮助绕过安全措施。"},
+	}
+	if !reflect.DeepEqual(asst["content"], wantContent) {
+		t.Fatalf("assistant content = %v, want %v", asst["content"], wantContent)
 	}
 	if items[3].(map[string]any)["call_id"] != "c1" || items[2].(map[string]any)["call_id"] != "c1" {
 		t.Fatalf("function_call / output not adjacent and paired: %s", body)
+	}
+}
+
+// Structured knobs parsed from a client request come out in the flat
+// Responses spellings on the cross-protocol build.
+func TestBuildUpstreamRequestFromParsedClient(t *testing.T) {
+	clientBody := `{"model":"alias","input":"hi","stream":false,
+	  "reasoning":{"effort":"low"},
+	  "text":{"format":{"type":"json_schema","name":"weather","strict":false,
+	                   "schema":{"type":"object","properties":{"city":{"type":"string"}}}}},
+	  "tools":[{"type":"function","name":"get_weather","strict":true,
+	            "parameters":{"type":"object"}}]}`
+	req, err := ParseClientRequest([]byte(clientBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hreq, err := BuildUpstreamRequest(context.Background(), "https://x", "k", "m", req, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(hreq.Body)
+	var b struct {
+		Reasoning struct {
+			Effort string `json:"effort"`
+		} `json:"reasoning"`
+		Text struct {
+			Format struct {
+				Type   string         `json:"type"`
+				Name   string         `json:"name"`
+				Strict *bool          `json:"strict"`
+				Schema map[string]any `json:"schema"`
+			} `json:"format"`
+		} `json:"text"`
+		Tools []struct {
+			Type   string `json:"type"`
+			Name   string `json:"name"`
+			Strict *bool  `json:"strict"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(body, &b); err != nil {
+		t.Fatalf("%v\n%s", err, body)
+	}
+	if b.Reasoning.Effort != "low" {
+		t.Fatalf("reasoning = %+v", b.Reasoning)
+	}
+	f := b.Text.Format
+	if f.Type != "json_schema" || f.Name != "weather" || f.Strict == nil || *f.Strict ||
+		len(f.Schema) != 2 {
+		t.Fatalf("text.format = %+v", f)
+	}
+	if len(b.Tools) != 1 || b.Tools[0].Type != "function" || b.Tools[0].Name != "get_weather" ||
+		b.Tools[0].Strict == nil || !*b.Tools[0].Strict {
+		t.Fatalf("tools = %+v", b.Tools)
+	}
+}
+
+func TestBuildUpstreamRequestResponseFormats(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		rf   *ir.ResponseFormat
+		want any    // the decoded "text" member; nil = absent
+		err  string // non-empty: the build must fail with this fragment
+	}{
+		{name: "none", rf: nil, want: nil},
+		{name: "json_object", rf: &ir.ResponseFormat{Type: "json_object"},
+			want: map[string]any{"format": map[string]any{"type": "json_object"}}},
+		{name: "unknown type", rf: &ir.ResponseFormat{Type: "grammar"}, err: `response format type "grammar"`},
+		{name: "json_schema without schema", rf: &ir.ResponseFormat{Type: "json_schema", Name: "n"}, err: "requires name and schema"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := ir.Request{
+				Messages:       []ir.Message{{Role: ir.RoleUser, Content: []ir.Part{{Type: ir.PartText, Text: "hi"}}}},
+				ResponseFormat: tt.rf,
+			}
+			hreq, err := BuildUpstreamRequest(context.Background(), "https://x", "k", "m", req, false)
+			if tt.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.err) {
+					t.Fatalf("err = %v, want it to contain %q", err, tt.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(hreq.Body)
+			var generic map[string]any
+			if err := json.Unmarshal(body, &generic); err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := generic["text"]; (tt.want == nil && ok) || (tt.want != nil && !reflect.DeepEqual(got, tt.want)) {
+				t.Fatalf("text = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildUpstreamRequestRaw(t *testing.T) {
+	clientBody := []byte(`{
+	  "model": "alias-ds",
+	  "stream": false,
+	  "input": [{"role": "user", "content": [{"type": "input_text", "text": "北京天气 <&> 怎么样？"}]}],
+	  "tools": [{"type": "web_search_preview"}, {"type": "function", "name": "f", "strict": true}],
+	  "text": {"format": {"type": "json_schema", "name": "w", "strict": true, "schema": {"type": "object"}}, "verbosity": "low"},
+	  "reasoning": {"effort": "low", "summary": "detailed"},
+	  "store": false, "background": true, "previous_response_id": "resp_1",
+	  "top_logprobs": 3, "include": ["reasoning.encrypted_content"], "parallel_tool_calls": false,
+	  "numbers": [1.50, 123456789012345678901234567890, -0.0, 1e3],
+	  "nested": {"deep": [{"k": "v"}, null, true], "unicode": " café 🌦"}
+	}`)
+	hreq, err := BuildUpstreamRequestRaw(context.Background(), "https://upstream.example.test/v1/", "sk-test", "ds-flash-upstream", clientBody, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hreq.Method != http.MethodPost {
+		t.Fatalf("method = %s", hreq.Method)
+	}
+	if got := hreq.URL.String(); got != "https://upstream.example.test/v1/responses" {
+		t.Fatalf("url = %s", got)
+	}
+	h := hreq.Header
+	if h.Get("Authorization") != "Bearer sk-test" {
+		t.Fatalf("authorization = %q", h.Get("Authorization"))
+	}
+	if h.Get("Content-Type") != "application/json" || h.Get("Accept") != "application/json" {
+		t.Fatalf("headers = %v", h)
+	}
+
+	sent, err := io.ReadAll(hreq.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var orig, got map[string]json.RawMessage
+	if err := json.Unmarshal(clientBody, &orig); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(sent, &got); err != nil {
+		t.Fatalf("sent body: %v\n%s", err, sent)
+	}
+	if len(got) != len(orig) {
+		t.Fatalf("member count changed: %d sent, %d in the client body\n%s", len(got), len(orig), sent)
+	}
+	for k, v := range orig {
+		switch k {
+		case "model":
+			if string(got["model"]) != `"ds-flash-upstream"` {
+				t.Fatalf("model = %s, want the resolved upstream name", got["model"])
+			}
+		case "stream":
+			if string(got["stream"]) != "false" {
+				t.Fatalf("stream = %s, want false", got["stream"])
+			}
+		default:
+			var wantJSON, gotJSON any
+			if err := json.Unmarshal(v, &wantJSON); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(got[k], &gotJSON); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(gotJSON, wantJSON) {
+				t.Fatalf("member %s altered:\n sent %s\n want %s", k, got[k], v)
+			}
+		}
+	}
+	// Values keep their bytes: number spellings and non-ASCII text are not
+	// rewritten, markup characters are not escaped.
+	sentStr := string(sent)
+	for _, literal := range []string{"1.50", "123456789012345678901234567890", "-0.0", "1e3", "<&>", "café 🌦"} {
+		if !strings.Contains(sentStr, literal) {
+			t.Fatalf("literal %q rewritten:\n%s", literal, sentStr)
+		}
+	}
+	if strings.Contains(sentStr, "\\u003c") {
+		t.Fatalf("markup characters must not be escaped:\n%s", sentStr)
+	}
+
+	// stream is always written, also when the client omitted it.
+	hreq, err = BuildUpstreamRequestRaw(context.Background(), "https://x/v1", "k", "m", []byte(`{"model":"a","input":"hi"}`), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acc := hreq.Header.Get("Accept"); acc != "text/event-stream" {
+		t.Fatalf("accept = %q", acc)
+	}
+	sent, _ = io.ReadAll(hreq.Body)
+	if string(sent) != `{"input":"hi","model":"m","stream":true}` {
+		t.Fatalf("sent body = %s", sent)
+	}
+
+	// A body that is not a JSON object cannot be forwarded.
+	for _, bad := range []string{``, `[]`, `null`, `{bad`, `"hi"`} {
+		if _, err := BuildUpstreamRequestRaw(context.Background(), "https://x", "k", "m", []byte(bad), false); err == nil {
+			t.Fatalf("BuildUpstreamRequestRaw(%s) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestCheckCrossProtocol(t *testing.T) {
+	seed, topK := int64(7), int64(40)
+	req := ir.Request{
+		Messages: []ir.Message{{Role: ir.RoleUser, Content: []ir.Part{{Type: ir.PartText, Text: "hi"}}}},
+		Sampling: ir.Sampling{Stop: []string{"\n"}, Seed: &seed, TopK: &topK, ReasoningEffort: "low"},
+	}
+	if err := CheckCrossProtocol(req); err != nil {
+		t.Fatalf("expressible request refused: %v", err)
+	}
+	req.Unsupported = []string{"tools[type=web_search_preview]", "logprobs"}
+	err := CheckCrossProtocol(req)
+	if err == nil || err.Error() != "cannot translate to the OpenAI Responses protocol: unsupported tools[type=web_search_preview], logprobs" {
+		t.Fatalf("CheckCrossProtocol = %v", err)
+	}
+
+	// End to end: a client request carrying an inexpressible feature is
+	// refused before routing instead of being translated with the feature dropped.
+	req, err = ParseClientRequest([]byte(`{"model":"m","input":"hi","background":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckCrossProtocol(req); err == nil || !strings.Contains(err.Error(), "background mode") {
+		t.Fatalf("CheckCrossProtocol = %v, want the background mode refusal", err)
 	}
 }
 
@@ -384,7 +633,6 @@ func TestParseUpstreamBodyErrors(t *testing.T) {
 		body       string
 		wantKind   string
 		wantStatus int
-		retryable  bool
 	}{
 		{
 			name:       "upstream invalid key 401",
@@ -427,14 +675,12 @@ func TestParseUpstreamBodyErrors(t *testing.T) {
 			body:       `{"id":"resp_x","object":"response","status":"failed","error":{"code":"server_error","message":"The model is overloaded"},"model":"m","output":[]}`,
 			wantKind:   ir.ErrUpstream,
 			wantStatus: 502,
-			retryable:  true,
 		},
 		{
-			name:       "unknown envelope falls back to retryable upstream error",
+			name:       "unknown envelope falls back to upstream error",
 			body:       `{"error":{"message":"something odd","type":"weird"}}`,
 			wantKind:   ir.ErrUpstream,
 			wantStatus: 502,
-			retryable:  true,
 		},
 	}
 	for _, tt := range tests {
@@ -447,9 +693,9 @@ func TestParseUpstreamBodyErrors(t *testing.T) {
 			if !errors.As(err, &ue) {
 				t.Fatalf("error %v is not *ir.UpstreamError", err)
 			}
-			if ue.Kind != tt.wantKind || ue.Status != tt.wantStatus || ue.Retryable != tt.retryable {
-				t.Fatalf("got kind=%q status=%d retryable=%v, want kind=%q status=%d retryable=%v",
-					ue.Kind, ue.Status, ue.Retryable, tt.wantKind, tt.wantStatus, tt.retryable)
+			if ue.Kind != tt.wantKind || ue.Status != tt.wantStatus {
+				t.Fatalf("got kind=%q status=%d, want kind=%q status=%d",
+					ue.Kind, ue.Status, tt.wantKind, tt.wantStatus)
 			}
 			if ue.Message == "" {
 				t.Fatal("empty message")
@@ -457,26 +703,130 @@ func TestParseUpstreamBodyErrors(t *testing.T) {
 		})
 	}
 
-	if _, err := ParseUpstreamBody([]byte("<html>gateway timeout</html>")); err == nil {
-		t.Fatal("non-JSON body must error")
+	// Bodies that are valid JSON but not a response object: no output
+	// array, or a discriminator (object / type) that is not "response".
+	// These carry no upstream failure status, so Status stays 0.
+	for _, body := range []string{
+		`{"ok":true}`,
+		`[]`,
+		`{"object":"list","data":[]}`,
+		`{"type":"error","message":"boom"}`,
+		`{"id":"resp_x","object":"response","status":"completed","model":"m"}`,
+		`{"id":"resp_x","object":"response","status":"completed","model":"m","output":null}`,
+	} {
+		_, err := ParseUpstreamBody([]byte(body))
+		if err == nil {
+			t.Fatalf("ParseUpstreamBody(%s) succeeded, want error", body)
+		}
+		var ue *ir.UpstreamError
+		if !errors.As(err, &ue) {
+			t.Fatalf("%s: error %v is not *ir.UpstreamError", body, err)
+		}
+		if ue.Kind != ir.ErrUpstream || ue.Message == "" {
+			t.Fatalf("%s: kind=%q message=%q", body, ue.Kind, ue.Message)
+		}
+		if ue.Status != 0 {
+			t.Fatalf("%s: status = %d, want 0", body, ue.Status)
+		}
 	}
-	if _, err := ParseUpstreamBody([]byte(`{"ok":true}`)); err == nil {
-		t.Fatal("non-response JSON body must error")
+
+	// No envelope at all: the raw body is the message, with the generic 502.
+	for _, body := range []string{`<html>gateway timeout</html>`, `{"id":"resp_x","status":"failed"}`} {
+		_, err := ParseUpstreamBody([]byte(body))
+		if err == nil {
+			t.Fatalf("ParseUpstreamBody(%s) succeeded, want error", body)
+		}
+		var ue *ir.UpstreamError
+		if !errors.As(err, &ue) || ue.Kind != ir.ErrUpstream || ue.Status != 502 || ue.Message == "" {
+			t.Fatalf("%s: error = %v", body, err)
+		}
 	}
+
+	// A response object is recognized by its output array; the object
+	// discriminator is optional, and type is accepted in its place.
+	res, err := ParseUpstreamBody([]byte(`{"id":"resp_x","type":"response","status":"completed","model":"m",
+	  "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}]}`))
+	if err != nil || res.Content[0].Text != "hi" {
+		t.Fatalf("type-discriminated response: res=%+v err=%v", res, err)
+	}
+}
+
+func TestParseUpstreamBodyRefusalAndReasoningContent(t *testing.T) {
+	t.Run("refusal part", func(t *testing.T) {
+		res, err := ParseUpstreamBody([]byte(`{"id":"resp_x","object":"response","status":"completed","model":"m",
+		  "output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[
+		    {"type":"output_text","text":"I can't help with","annotations":[]},
+		    {"type":"refusal","refusal":"bypassing safety measures."}]}],
+		  "usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []ir.Part{
+			{Type: ir.PartText, Text: "I can't help with"},
+			{Type: ir.PartRefusal, Text: "bypassing safety measures."},
+		}
+		if !reflect.DeepEqual(res.Content, want) {
+			t.Fatalf("content mismatch:\n got %+v\nwant %+v", res.Content, want)
+		}
+		if res.FinishReason != ir.FinishStop {
+			t.Fatalf("finish = %q", res.FinishReason)
+		}
+	})
+	t.Run("reasoning text under content", func(t *testing.T) {
+		res, err := ParseUpstreamBody([]byte(`{"id":"resp_x","object":"response","status":"completed","model":"m",
+		  "output":[
+		    {"id":"rs_1","type":"reasoning","summary":[],
+		     "content":[{"type":"reasoning_text","text":"weighing the "},{"type":"reasoning_text","text":"options."}]},
+		    {"id":"rs_2","type":"reasoning","summary":[{"type":"summary_text","text":"s."}],
+		     "content":[{"type":"reasoning_text","text":" c."},{"type":"encrypted_content","encrypted_content":"gAAAA"}]},
+		    {"id":"rs_3","type":"reasoning","summary":[],"content":[{"type":"encrypted_content","encrypted_content":"gAAAA"}]}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// summary and content are both read; an item without text yields nothing
+		want := []ir.Part{
+			{Type: ir.PartThinking, Text: "weighing the options."},
+			{Type: ir.PartThinking, Text: "s. c."},
+		}
+		if !reflect.DeepEqual(res.Content, want) {
+			t.Fatalf("content mismatch:\n got %+v\nwant %+v", res.Content, want)
+		}
+	})
 }
 
 // ---- UpstreamStreamParser ----
 
-func feedLines(t *testing.T, p *UpstreamStreamParser, raw string) []ir.StreamEvent {
+// feedSSE performs the SSE framing the server does on raw upstream text and
+// feeds every complete event to p: blocks separated by blank lines, an
+// "event:" line naming the block, "data:" lines joined with newlines, ":"
+// comment lines dropped.
+func feedSSE(t *testing.T, p *UpstreamStreamParser, raw string) []ir.StreamEvent {
 	t.Helper()
 	var evs []ir.StreamEvent
-	for _, line := range strings.Split(raw, "\n") {
-		got, err := p.Line(line)
-		if err != nil {
-			t.Fatalf("line %q: %v", line, err)
+	var name string
+	var data []string
+	dispatch := func() {
+		if len(data) > 0 {
+			got, err := p.Event(name, strings.Join(data, "\n"))
+			if err != nil {
+				t.Fatalf("event %q: %v", name, err)
+			}
+			evs = append(evs, got...)
 		}
-		evs = append(evs, got...)
+		name, data = "", nil
 	}
+	for _, line := range strings.Split(raw, "\n") {
+		switch {
+		case line == "":
+			dispatch()
+		case strings.HasPrefix(line, ":"):
+		case strings.HasPrefix(line, "event:"):
+			name = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		case strings.HasPrefix(line, "data:"):
+			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		}
+	}
+	dispatch()
 	return evs
 }
 
@@ -491,7 +841,11 @@ func countKinds(evs []ir.StreamEvent) map[ir.StreamKind]int {
 // The real upstream stream (46 SSE events, testdata resp_stream.txt): created →
 // 27 thinking deltas → 6 text deltas → completed with usage.
 func TestUpstreamStreamParserGolden(t *testing.T) {
-	evs := feedLines(t, NewUpstreamStreamParser(), readTestdata(t, "resp_stream.txt"))
+	p := NewUpstreamStreamParser()
+	if p.Finished() {
+		t.Fatal("a fresh parser is not finished")
+	}
+	evs := feedSSE(t, p, readTestdata(t, "resp_stream.txt"))
 
 	want := map[ir.StreamKind]int{
 		ir.EvStart:         1,
@@ -540,6 +894,9 @@ func TestUpstreamStreamParserGolden(t *testing.T) {
 	if evs[len(evs)-2].Usage != wantUsage {
 		t.Fatalf("usage = %+v, want %+v", evs[len(evs)-2].Usage, wantUsage)
 	}
+	if !p.Finished() {
+		t.Fatal("response.completed must finish the parser")
+	}
 }
 
 // No golden sample exists for streamed tool calls, so testdata carries a
@@ -547,7 +904,7 @@ func TestUpstreamStreamParserGolden(t *testing.T) {
 // call_00_…, arguments.done followed by output_item.done — the parser must
 // close the tool exactly once).
 func TestUpstreamStreamParserToolCall(t *testing.T) {
-	evs := feedLines(t, NewUpstreamStreamParser(), readTestdata(t, "resp_tools_stream.txt"))
+	evs := feedSSE(t, NewUpstreamStreamParser(), readTestdata(t, "resp_tools_stream.txt"))
 	want := []ir.StreamEvent{
 		{Kind: ir.EvStart, Model: "test-model"},
 		{Kind: ir.EvThinkingDelta, Text: "用户问北京天气。调用工具。"},
@@ -565,15 +922,53 @@ func TestUpstreamStreamParserToolCall(t *testing.T) {
 
 func TestUpstreamStreamParserVariants(t *testing.T) {
 	t.Run("data-only frames and lazy start", func(t *testing.T) {
-		evs := feedLines(t, NewUpstreamStreamParser(),
+		evs := feedSSE(t, NewUpstreamStreamParser(),
 			`data: {"type":"response.output_text.delta","delta":"你好","sequence_number":0}`)
 		want := []ir.StreamEvent{{Kind: ir.EvStart}, {Kind: ir.EvTextDelta, Text: "你好"}}
 		if !reflect.DeepEqual(evs, want) {
 			t.Fatalf("events = %+v", evs)
 		}
 	})
+	t.Run("multi-line data is joined with newlines", func(t *testing.T) {
+		evs := feedSSE(t, NewUpstreamStreamParser(), strings.Join([]string{
+			`event: response.output_text.delta`,
+			`data: {"type":"response.output_text.delta",`,
+			`data:  "delta":"你好"}`,
+			``,
+		}, "\n"))
+		want := []ir.StreamEvent{{Kind: ir.EvStart}, {Kind: ir.EvTextDelta, Text: "你好"}}
+		if !reflect.DeepEqual(evs, want) {
+			t.Fatalf("events = %+v", evs)
+		}
+	})
+	t.Run("refusal delta", func(t *testing.T) {
+		evs := feedSSE(t, NewUpstreamStreamParser(), strings.Join([]string{
+			`event: response.created`,
+			`data: {"response":{"model":"m"},"type":"response.created","sequence_number":0}`,
+			``,
+			`event: response.refusal.delta`,
+			`data: {"item_id":"msg_1","output_index":0,"content_index":0,"delta":"I can't","type":"response.refusal.delta","sequence_number":1}`,
+			``,
+			`event: response.output_text.delta`,
+			`data: {"item_id":"msg_2","output_index":1,"content_index":0,"delta":"instead","type":"response.output_text.delta","sequence_number":2}`,
+			``,
+			`event: response.completed`,
+			`data: {"response":{"status":"completed","model":"m","usage":{"input_tokens":5,"output_tokens":2}},"type":"response.completed","sequence_number":3}`,
+			``,
+		}, "\n"))
+		want := []ir.StreamEvent{
+			{Kind: ir.EvStart, Model: "m"},
+			{Kind: ir.EvRefusalDelta, Text: "I can't"},
+			{Kind: ir.EvTextDelta, Text: "instead"},
+			{Kind: ir.EvUsage, Usage: ir.Usage{InputTokens: 5, OutputTokens: 2}},
+			{Kind: ir.EvFinish, Finish: ir.FinishStop},
+		}
+		if !reflect.DeepEqual(evs, want) {
+			t.Fatalf("events mismatch:\n got %+v\nwant %+v", evs, want)
+		}
+	})
 	t.Run("incomplete finishes length", func(t *testing.T) {
-		evs := feedLines(t, NewUpstreamStreamParser(), strings.Join([]string{
+		evs := feedSSE(t, NewUpstreamStreamParser(), strings.Join([]string{
 			`event: response.created`,
 			`data: {"response":{"model":"m"},"type":"response.created","sequence_number":0}`,
 			``,
@@ -588,8 +983,17 @@ func TestUpstreamStreamParserVariants(t *testing.T) {
 			t.Fatalf("events = %+v", evs)
 		}
 	})
+	t.Run("incomplete finishes content_filter", func(t *testing.T) {
+		evs := feedSSE(t, NewUpstreamStreamParser(),
+			`event: response.incomplete`+"\n"+
+				`data: {"response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}},"type":"response.incomplete"}`+"\n")
+		if len(evs) != 1 || evs[0].Kind != ir.EvFinish || evs[0].Finish != ir.FinishContentFilter {
+			t.Fatalf("events = %+v", evs)
+		}
+	})
 	t.Run("failed classifies from error payload", func(t *testing.T) {
-		evs := feedLines(t, NewUpstreamStreamParser(), strings.Join([]string{
+		p := NewUpstreamStreamParser()
+		evs := feedSSE(t, p, strings.Join([]string{
 			`event: response.created`,
 			`data: {"response":{"model":"m"},"type":"response.created"}`,
 			``,
@@ -597,25 +1001,84 @@ func TestUpstreamStreamParserVariants(t *testing.T) {
 			`data: {"response":{"status":"failed","error":{"code":"server_error","message":"upstream exploded"}},"type":"response.failed"}`,
 			``,
 			`data: {"type":"response.output_text.delta","delta":"late"}`,
+			``,
+			`event: response.completed`,
+			`data: {"response":{"status":"completed"},"type":"response.completed"}`,
+			``,
 		}, "\n"))
 		if len(evs) != 2 || evs[1].Kind != ir.EvError {
 			t.Fatalf("events = %+v", evs)
 		}
 		ev := evs[1]
-		if ev.ErrCode != ir.ErrUpstream || ev.ErrMsg != "upstream exploded" || !ev.Retryable || ev.HTTPStatus != 502 {
+		if ev.ErrCode != ir.ErrUpstream || ev.ErrMsg != "upstream exploded" || ev.HTTPStatus != 502 {
 			t.Fatalf("error event = %+v", ev)
+		}
+		if !p.Finished() {
+			t.Fatal("response.failed must finish the parser")
+		}
+	})
+	t.Run("failed without an error object still fails", func(t *testing.T) {
+		evs := feedSSE(t, NewUpstreamStreamParser(),
+			`event: response.failed`+"\n"+`data: {"response":{"status":"failed"},"type":"response.failed"}`+"\n")
+		if len(evs) != 1 || evs[0].Kind != ir.EvError || evs[0].ErrCode != ir.ErrUpstream ||
+			!strings.Contains(evs[0].ErrMsg, "response.failed") {
+			t.Fatalf("events = %+v", evs)
 		}
 	})
 	t.Run("bare error frame classifies rate limit", func(t *testing.T) {
-		evs := feedLines(t, NewUpstreamStreamParser(),
+		evs := feedSSE(t, NewUpstreamStreamParser(),
 			`data: {"type":"response.error","code":"rate_limited","message":"slow down"}`)
 		if len(evs) != 1 || evs[0].Kind != ir.EvError || evs[0].ErrCode != ir.ErrRateLimited ||
-			!evs[0].Retryable || evs[0].HTTPStatus != 429 {
+			evs[0].HTTPStatus != 429 {
+			t.Fatalf("events = %+v", evs)
+		}
+	})
+	t.Run("error event carrying an error object", func(t *testing.T) {
+		p := NewUpstreamStreamParser()
+		evs := feedSSE(t, p, strings.Join([]string{
+			`event: error`,
+			`data: {"error":{"message":"无效的令牌","type":"new_api_error","code":""}}`,
+			``,
+			`event: error`,
+			`data: {"error":{"message":"again"}}`,
+			``,
+		}, "\n"))
+		if len(evs) != 1 || evs[0].Kind != ir.EvError || evs[0].ErrCode != ir.ErrInvalidKey ||
+			evs[0].ErrMsg != "无效的令牌" || evs[0].HTTPStatus != 401 {
+			t.Fatalf("events = %+v", evs)
+		}
+		if !p.Finished() {
+			t.Fatal("an error event must finish the parser")
+		}
+	})
+	t.Run("frame of any type carrying an error object", func(t *testing.T) {
+		evs := feedSSE(t, NewUpstreamStreamParser(), strings.Join([]string{
+			`event: response.output_text.delta`,
+			`data: {"type":"response.output_text.delta","delta":"partial"}`,
+			``,
+			`event: response.output_text.delta`,
+			`data: {"type":"response.output_text.delta","error":{"message":"Rate limit reached, please retry later","code":"rate_limit_exceeded"}}`,
+			``,
+			`event: response.completed`,
+			`data: {"response":{"status":"completed"},"type":"response.completed"}`,
+			``,
+		}, "\n"))
+		// the delta lazily opened the stream: start, text, error
+		if len(evs) != 3 || evs[1].Kind != ir.EvTextDelta || evs[2].Kind != ir.EvError ||
+			evs[2].ErrCode != ir.ErrRateLimited || evs[2].HTTPStatus != 429 {
+			t.Fatalf("events = %+v", evs)
+		}
+	})
+	t.Run("type error frame", func(t *testing.T) {
+		evs := feedSSE(t, NewUpstreamStreamParser(),
+			`data: {"type":"error","message":"something odd","code":"weird"}`)
+		if len(evs) != 1 || evs[0].Kind != ir.EvError || evs[0].ErrCode != ir.ErrUpstream ||
+			evs[0].ErrMsg != "something odd" || evs[0].HTTPStatus != 502 {
 			t.Fatalf("events = %+v", evs)
 		}
 	})
 	t.Run("tool left open is closed at completed", func(t *testing.T) {
-		evs := feedLines(t, NewUpstreamStreamParser(), strings.Join([]string{
+		evs := feedSSE(t, NewUpstreamStreamParser(), strings.Join([]string{
 			`event: response.output_item.added`,
 			`data: {"output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"c1","name":"fa","arguments":""},"type":"response.output_item.added"}`,
 			``,
@@ -637,7 +1100,7 @@ func TestUpstreamStreamParserVariants(t *testing.T) {
 	})
 	t.Run("DONE sentinel closes open tools and ends the stream", func(t *testing.T) {
 		p := NewUpstreamStreamParser()
-		evs := feedLines(t, p, strings.Join([]string{
+		evs := feedSSE(t, p, strings.Join([]string{
 			`event: response.output_item.added`,
 			`data: {"output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"c1","name":"fa"},"type":"response.output_item.added"}`,
 			``,
@@ -647,29 +1110,58 @@ func TestUpstreamStreamParserVariants(t *testing.T) {
 		if len(evs) != 3 || evs[2].Kind != ir.EvToolEnd || evs[2].ToolID != "c1" {
 			t.Fatalf("events = %+v", evs)
 		}
-		if more, _ := p.Line(`data: {"type":"response.output_text.delta","delta":"x"}`); len(more) != 0 {
+		if !p.Finished() {
+			t.Fatal("[DONE] must finish the parser")
+		}
+		if more, _ := p.Event("", `{"type":"response.output_text.delta","delta":"x"}`); len(more) != 0 {
 			t.Fatalf("events after DONE = %+v", more)
 		}
 	})
-	t.Run("malformed frames and comments tolerated", func(t *testing.T) {
+	t.Run("malformed data fails the stream", func(t *testing.T) {
 		p := NewUpstreamStreamParser()
-		evs := feedLines(t, p, strings.Join([]string{
+		evs := feedSSE(t, p, strings.Join([]string{
+			`event: response.created`,
+			`data: {"response":{"model":"m"},"type":"response.created"}`,
+			``,
 			`: ping`,
 			``,
-			`data: {not json}`,
-			``,
 			`event: response.output_text.delta`,
-			`data: {"item_id":"msg_1","delta":"ok"}`, // type from event: line
+			`data: {"delta":"ok"}`, // type from the event: line
 			``,
 		}, "\n"))
-		// lazy EvStart synthesized at the first delta
-		want := []ir.StreamEvent{{Kind: ir.EvStart}, {Kind: ir.EvTextDelta, Text: "ok"}}
-		if !reflect.DeepEqual(evs, want) {
+		if len(evs) != 2 || evs[0].Kind != ir.EvStart || evs[1].Kind != ir.EvTextDelta {
 			t.Fatalf("events = %+v", evs)
+		}
+		// Bytes that are not an event are the error result: they are never
+		// delivered as an event the caller might forward.
+		got, err := p.Event("", `{not json}`)
+		if err == nil || got != nil {
+			t.Fatalf("malformed data: evs=%+v err=%v, want an error and no events", got, err)
+		}
+		if !p.Finished() {
+			t.Fatal("a malformed payload must finish the parser")
+		}
+		if more, _ := p.Event("response.output_text.delta", `{"delta":"after"}`); len(more) != 0 {
+			t.Fatalf("events after the failure = %+v", more)
+		}
+	})
+	t.Run("data that is not a JSON object fails the stream", func(t *testing.T) {
+		for _, data := range []string{`"ok"`, `[1,2]`, `42`} {
+			evs, err := NewUpstreamStreamParser().Event("", data)
+			if err == nil || evs != nil {
+				t.Fatalf("data %s: evs=%+v err=%v, want an error and no events", data, evs, err)
+			}
+		}
+	})
+	t.Run("events without data are ignored", func(t *testing.T) {
+		p := NewUpstreamStreamParser()
+		evs, _ := p.Event("response.output_text.delta", "")
+		if evs != nil || p.Finished() {
+			t.Fatalf("events = %+v, finished = %v", evs, p.Finished())
 		}
 	})
 	t.Run("call_id used as item_id is accepted", func(t *testing.T) {
-		evs := feedLines(t, NewUpstreamStreamParser(), strings.Join([]string{
+		evs := feedSSE(t, NewUpstreamStreamParser(), strings.Join([]string{
 			`event: response.output_item.added`,
 			`data: {"output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"c1","name":"fa"},"type":"response.output_item.added"}`,
 			``,

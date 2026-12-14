@@ -125,6 +125,29 @@ func (r *Router) Sources() []Source {
 	return cloneSources(r.sources)
 }
 
+// PreferredPriority returns the highest priority among the enabled sources
+// serving alias, and false when no enabled source serves it. A request
+// served by a source below that priority did not get the routing the
+// configuration prefers (a preferred source failed or is cooling).
+func (r *Router) PreferredPriority(alias string) (int, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var top int
+	found := false
+	for _, s := range r.sources {
+		if !s.Enabled {
+			continue
+		}
+		if _, ok := s.Models[alias]; !ok {
+			continue
+		}
+		if !found || s.Priority > top {
+			top, found = s.Priority, true
+		}
+	}
+	return top, found
+}
+
 // Pick selects a source for alias (see the package comment for semantics).
 // The returned Source shares its Models map with the router's view; callers
 // must treat it as read-only.

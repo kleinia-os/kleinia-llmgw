@@ -12,6 +12,20 @@ import (
 	"kleinia.io/llmgw/internal/ir"
 )
 
+// CheckCrossProtocol reports why req cannot be translated to the Anthropic
+// Messages protocol; nil when it can. Structured output is the one IR
+// feature with no Anthropic spelling besides what req.Unsupported already
+// lists.
+func CheckCrossProtocol(req ir.Request) error {
+	if err := req.UnsupportedErr("Anthropic Messages"); err != nil {
+		return err
+	}
+	if req.ResponseFormat != nil {
+		return errors.New("response_format has no Anthropic Messages equivalent: structured output needs an OpenAI-protocol upstream")
+	}
+	return nil
+}
+
 // BuildUpstreamRequest builds the outbound POST {baseURL}/messages request
 // with anthropic auth headers set. model is the concrete upstream model name
 // (the client alias is already resolved by the router).
@@ -20,6 +34,37 @@ func BuildUpstreamRequest(ctx context.Context, baseURL, apiKey, model string, re
 	if err != nil {
 		return nil, fmt.Errorf("anthropic: build upstream body: %w", err)
 	}
+	return newUpstreamRequest(ctx, baseURL, apiKey, body, stream)
+}
+
+// BuildUpstreamRequestRaw builds the request for a client that already
+// speaks Anthropic Messages: body is the client's JSON with only three
+// fields rewritten — model, stream, and max_tokens when the client omitted
+// it (the spec requires it; 4096 is the gateway's default). Everything else
+// (cache_control, thinking signatures, server tools, metadata) is forwarded
+// as the client wrote it.
+func BuildUpstreamRequestRaw(ctx context.Context, baseURL, apiKey, model string, body []byte, stream bool) (*http.Request, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return nil, errors.New("anthropic: request body must be a JSON object")
+	}
+	set := func(key string, v any) {
+		b, _ := json.Marshal(v)
+		obj[key] = b
+	}
+	set("model", model)
+	set("stream", stream)
+	if raw, ok := obj["max_tokens"]; !ok || string(raw) == "null" {
+		set("max_tokens", defaultMaxTokens)
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return nil, err
+	}
+	return newUpstreamRequest(ctx, baseURL, apiKey, out, stream)
+}
+
+func newUpstreamRequest(ctx context.Context, baseURL, apiKey string, body []byte, stream bool) (*http.Request, error) {
 	url := strings.TrimRight(baseURL, "/") + "/messages"
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -37,8 +82,7 @@ func BuildUpstreamRequest(ctx context.Context, baseURL, apiKey, model string, re
 	return hreq, nil
 }
 
-// upstreamBody is the outbound request body. Extra carries pass-through
-// fields (thinking, metadata, ...) merged in at marshal time.
+// upstreamBody is the outbound request body of a translated call.
 type upstreamBody struct {
 	Model         string              `json:"model"`
 	System        string              `json:"system,omitempty"`
@@ -51,32 +95,6 @@ type upstreamBody struct {
 	Tools         []wireTool          `json:"tools,omitempty"`
 	ToolChoice    *upstreamToolChoice `json:"tool_choice,omitempty"`
 	Stream        bool                `json:"stream,omitempty"`
-
-	Extra map[string]json.RawMessage `json:"-"`
-}
-
-// MarshalJSON merges the Extra pass-through fields after the owned fields;
-// owned fields always win on collision.
-func (b upstreamBody) MarshalJSON() ([]byte, error) {
-	type plain upstreamBody
-	base, err := json.Marshal(plain(b))
-	if err != nil {
-		return nil, err
-	}
-	if len(b.Extra) == 0 {
-		return base, nil
-	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(base, &obj); err != nil {
-		return nil, err
-	}
-	for k, v := range b.Extra {
-		if _, taken := obj[k]; taken {
-			continue
-		}
-		obj[k] = v
-	}
-	return json.Marshal(obj)
 }
 
 type upstreamMessage struct {
@@ -89,15 +107,12 @@ type upstreamToolChoice struct {
 	Name string `json:"name,omitempty"` // only for "tool"
 }
 
-// upstreamOwnedFields are the body fields this codec serializes itself; Raw
-// entries with these keys are never passed through (they would collide).
-var upstreamOwnedFields = map[string]bool{
-	"model": true, "system": true, "messages": true, "tools": true,
-	"tool_choice": true, "max_tokens": true, "temperature": true,
-	"top_p": true, "top_k": true, "stop_sequences": true, "stream": true,
-}
-
 func marshalUpstreamBody(model string, req ir.Request, stream bool) ([]byte, error) {
+	if req.ResponseFormat != nil {
+		// The server refuses such requests before routing (CheckCrossProtocol);
+		// a build that still sees one must not drop it silently.
+		return nil, errors.New("response_format cannot be translated to the Anthropic Messages protocol")
+	}
 	msgs, system := upstreamMessages(req.Messages)
 	if len(msgs) == 0 {
 		return nil, errors.New("no user/assistant messages to send")
@@ -120,28 +135,35 @@ func marshalUpstreamBody(model string, req ir.Request, stream bool) ([]byte, err
 	if len(system) > 0 {
 		body.System = strings.Join(system, "\n")
 	}
-	for _, t := range req.Tools {
-		if t.Name == "" {
-			continue
+	// tool_choice "none" has no anthropic spelling: honoring it means the
+	// model gets no tools at all, so it cannot call one.
+	//
+	// A client tool is sent without a "type": the optional "custom" stamp
+	// makes some OpenAI-compatible gateways drop every tool that carries it,
+	// leaving the model without any.
+	none := req.ToolChoice != nil && req.ToolChoice.Type == ir.ToolChoiceNone
+	if !none {
+		for _, t := range req.Tools {
+			if t.Name == "" {
+				continue
+			}
+			body.Tools = append(body.Tools, wireTool{
+				Name:        t.Name,
+				Description: t.Description,
+				InputSchema: t.ParametersJSON,
+			})
 		}
-		body.Tools = append(body.Tools, wireTool{
-			Name:        t.Name,
-			Description: t.Description,
-			InputSchema: t.ParametersJSON,
-		})
-	}
-	if tc := req.ToolChoice; tc != nil {
-		switch tc.Type {
-		case ir.ToolChoiceAuto:
-			body.ToolChoice = &upstreamToolChoice{Type: "auto"}
-		case ir.ToolChoiceRequired: // anthropic spells "required" as "any"
-			body.ToolChoice = &upstreamToolChoice{Type: "any"}
-		case ir.ToolChoiceNamed:
-			body.ToolChoice = &upstreamToolChoice{Type: "tool", Name: tc.Name}
-			// "none" has no anthropic spelling; it is omitted.
+		if tc := req.ToolChoice; tc != nil {
+			switch tc.Type {
+			case ir.ToolChoiceAuto:
+				body.ToolChoice = &upstreamToolChoice{Type: "auto"}
+			case ir.ToolChoiceRequired: // anthropic spells "required" as "any"
+				body.ToolChoice = &upstreamToolChoice{Type: "any"}
+			case ir.ToolChoiceNamed:
+				body.ToolChoice = &upstreamToolChoice{Type: "tool", Name: tc.Name}
+			}
 		}
 	}
-	body.Extra = passthroughExtras(req.Raw)
 	return json.Marshal(body)
 }
 
@@ -149,8 +171,9 @@ func marshalUpstreamBody(model string, req ir.Request, stream bool) ([]byte, err
 // RoleSystem texts are collected for the top-level system field, RoleTool
 // messages are merged back into the next user message as leading tool_result
 // blocks (a trailing RoleTool with no following user turn gets its own user
-// message), and assistant thinking parts are dropped — they cannot be
-// replayed without a cryptographic signature, which the upstream does not produce.
+// message), refusal parts become text blocks, and assistant thinking parts
+// are dropped — they cannot be replayed without a cryptographic signature,
+// which the issuing upstream attaches only to its own output.
 func upstreamMessages(msgs []ir.Message) ([]upstreamMessage, []string) {
 	var out []upstreamMessage
 	var system []string
@@ -186,7 +209,7 @@ func upstreamMessages(msgs []ir.Message) ([]upstreamMessage, []string) {
 			}
 			for _, p := range m.Content {
 				switch p.Type {
-				case ir.PartText:
+				case ir.PartText, ir.PartRefusal:
 					blocks = append(blocks, textBlock{Type: "text", Text: p.Text})
 				case ir.PartImage:
 					if blk, ok := imageBlockFromURL(p.ImageURL); ok {
@@ -222,26 +245,6 @@ func upstreamMessages(msgs []ir.Message) ([]upstreamMessage, []string) {
 	return out, system
 }
 
-// passthroughExtras selects Raw fields that are safe to re-send to an
-// anthropic upstream (thinking, metadata, ...): valid non-null JSON whose
-// key does not collide with a field this codec serializes itself.
-func passthroughExtras(raw map[string]json.RawMessage) map[string]json.RawMessage {
-	if len(raw) == 0 {
-		return nil
-	}
-	var out map[string]json.RawMessage
-	for k, v := range raw {
-		if upstreamOwnedFields[k] || len(v) == 0 || string(v) == "null" || !json.Valid(v) {
-			continue
-		}
-		if out == nil {
-			out = map[string]json.RawMessage{}
-		}
-		out[k] = v
-	}
-	return out
-}
-
 // imageBlockFromURL converts an IR image part back into an anthropic image
 // block: data: URLs become base64 sources, http(s) URLs become url sources.
 func imageBlockFromURL(url string) (imageBlock, bool) {
@@ -265,8 +268,10 @@ func imageBlockFromURL(url string) (imageBlock, bool) {
 }
 
 // ParseUpstreamBody parses a complete non-streaming upstream response body.
-// Error bodies (both envelopes the upstream emits — the OpenAI-style {"error":{...}}
-// and the official {"type":"error",...}) return *ir.UpstreamError.
+// Error bodies (both envelopes the upstream emits — the OpenAI-style
+// {"error":{...}} and the official {"type":"error",...}) and 2xx bodies that
+// are not a message return *ir.UpstreamError; an upstream answering 200 with
+// something else is broken, not empty.
 func ParseUpstreamBody(body []byte) (ir.Response, error) {
 	var envelope struct {
 		Type       string          `json:"type"`
@@ -277,13 +282,15 @@ func ParseUpstreamBody(body []byte) (ir.Response, error) {
 		Usage      *upstreamUsage  `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return ir.Response{}, fmt.Errorf("anthropic: upstream body is not JSON: %w", err)
+		return ir.Response{}, &ir.UpstreamError{Kind: ir.ErrUpstream, Status: http.StatusBadGateway,
+			Message: "anthropic: upstream body is not JSON"}
 	}
 	if (len(envelope.Error) > 0 && string(envelope.Error) != "null") || envelope.Type == "error" {
 		return ir.Response{}, upstreamErrorFromBody(envelope.Error)
 	}
-	if envelope.Type != "message" {
-		return ir.Response{}, fmt.Errorf("anthropic: upstream body is not a message (type %q)", envelope.Type)
+	if envelope.Type != "message" || envelope.Content == nil {
+		return ir.Response{}, &ir.UpstreamError{Kind: ir.ErrUpstream, Status: http.StatusBadGateway,
+			Message: fmt.Sprintf("anthropic: upstream body is not a message (type %q)", envelope.Type)}
 	}
 	res := ir.Response{
 		Model:        envelope.Model,
@@ -297,8 +304,9 @@ func ParseUpstreamBody(body []byte) (ir.Response, error) {
 }
 
 // partsFromBlocks converts anthropic content blocks (or a bare string) into
-// IR parts. Unknown block types (redacted_thinking, server tool blocks)
-// have no IR spelling and are dropped.
+// IR parts. Block types with no IR spelling (server tool blocks, images in
+// assistant output) are left out: a translated request cannot have asked for
+// them.
 func partsFromBlocks(raw json.RawMessage) []ir.Part {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
@@ -324,10 +332,6 @@ func partsFromBlocks(raw json.RawMessage) []ir.Part {
 				ToolName:     b.Name,
 				ToolArgsJSON: compactArgs(b.Input),
 			})
-		case "image", "image_url":
-			if p, ok := imagePartFromBlock(b); ok {
-				parts = append(parts, p)
-			}
 		}
 	}
 	return parts
@@ -374,21 +378,21 @@ func classifyUpstreamError(etype, code, message string) *ir.UpstreamError {
 	case "permission_error":
 		return &ir.UpstreamError{Status: http.StatusForbidden, Kind: ir.ErrInvalidKey, Message: message}
 	case "rate_limit_error":
-		return &ir.UpstreamError{Status: http.StatusTooManyRequests, Kind: ir.ErrRateLimited, Message: message, Retryable: true}
+		return &ir.UpstreamError{Status: http.StatusTooManyRequests, Kind: ir.ErrRateLimited, Message: message}
 	case "not_found_error":
 		return &ir.UpstreamError{Status: http.StatusNotFound, Kind: ir.ErrNotFound, Message: message}
 	case "invalid_request_error":
 		return &ir.UpstreamError{Status: http.StatusBadRequest, Kind: ir.ErrUpstream, Message: message}
 	case "overloaded_error":
-		return &ir.UpstreamError{Status: 529, Kind: ir.ErrUpstream, Message: message, Retryable: true}
+		return &ir.UpstreamError{Status: 529, Kind: ir.ErrUpstream, Message: message}
 	case "api_error":
-		return &ir.UpstreamError{Status: http.StatusInternalServerError, Kind: ir.ErrUpstream, Message: message, Retryable: true}
+		return &ir.UpstreamError{Status: http.StatusInternalServerError, Kind: ir.ErrUpstream, Message: message}
 	case "timeout_error":
-		return &ir.UpstreamError{Status: http.StatusGatewayTimeout, Kind: ir.ErrUpstream, Message: message, Retryable: true}
+		return &ir.UpstreamError{Status: http.StatusGatewayTimeout, Kind: ir.ErrUpstream, Message: message}
 	}
 	// Unknown envelope: assume a transient gateway problem; the server
-	// overrides status/retryable from the real HTTP response anyway.
-	return &ir.UpstreamError{Status: http.StatusBadGateway, Kind: ir.ErrUpstream, Message: message, Retryable: true}
+	// overrides the status from the real HTTP response anyway.
+	return &ir.UpstreamError{Status: http.StatusBadGateway, Kind: ir.ErrUpstream, Message: message}
 }
 
 // contextLengthMessage recognizes token-length complaints in either
@@ -408,59 +412,101 @@ func contextLengthMessage(msg string) bool {
 
 // ---- upstream SSE parser ----
 
+// streamUsage is a usage object as it appears on the wire, field presence
+// preserved: message_start reports input-side counts, message_delta carries
+// the cumulative output count, and either may carry cache and reasoning
+// details.
+type streamUsage struct {
+	InputTokens              *int64 `json:"input_tokens"`
+	OutputTokens             *int64 `json:"output_tokens"`
+	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
+	BillingUsage             *struct {
+		OpenAIUsage *struct {
+			CompletionTokensDetails *struct {
+				ReasoningTokens int64 `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
+		} `json:"openai_usage"`
+	} `json:"billing_usage"`
+}
+
+// merge folds the reported fields into u; fields the object does not carry
+// keep their previous value.
+func (s *streamUsage) merge(u *ir.Usage) {
+	if s.InputTokens != nil {
+		// anthropic input_tokens excludes cache reads; IR includes them.
+		u.InputTokens = *s.InputTokens
+		if s.CacheReadInputTokens != nil {
+			u.InputTokens += *s.CacheReadInputTokens
+		}
+	}
+	if s.OutputTokens != nil {
+		u.OutputTokens = *s.OutputTokens
+	}
+	if s.CacheCreationInputTokens != nil {
+		u.CacheWriteTokens = *s.CacheCreationInputTokens
+	}
+	if s.CacheReadInputTokens != nil && s.InputTokens != nil {
+		u.CacheReadTokens = *s.CacheReadInputTokens
+	}
+	if s.BillingUsage != nil && s.BillingUsage.OpenAIUsage != nil && s.BillingUsage.OpenAIUsage.CompletionTokensDetails != nil {
+		u.ReasoningTokens = s.BillingUsage.OpenAIUsage.CompletionTokensDetails.ReasoningTokens
+	}
+}
+
 // UpstreamStreamParser converts an anthropic SSE stream into IR events.
 // The canonical chain is message_start → (content_block_start → deltas →
-// content_block_stop)×N → message_delta (authoritative cumulative usage +
-// stop_reason) → message_stop. message_start's input_tokens is only an
-// estimate on the sampled upstream (observed 10 vs a final 34), so usage is taken from
-// message_delta with last-wins semantics. Everything after message_stop is
-// ignored.
+// content_block_stop)×N → message_delta (cumulative usage + stop_reason) →
+// message_stop. Usage is merged across message_start and message_delta and
+// reported after each of them, so a message_delta that carries only
+// output_tokens still leaves the input counts from message_start intact.
 type UpstreamStreamParser struct {
-	eventName string // pending "event:" line, used when data lacks "type"
+	usage     ir.Usage
+	haveUsage bool
 	blocks    map[int]*streamBlock
-	stopped   bool
+	finished  bool
 }
 
 type streamBlock struct {
 	kind     string // "text" | "thinking" | "tool_use" | other
 	toolID   string
 	toolName string
+	// input is the complete argument object a tool_use block may arrive
+	// with instead of input_json_delta fragments.
+	input  string
+	deltas int
 }
 
 func NewUpstreamStreamParser() *UpstreamStreamParser {
 	return &UpstreamStreamParser{blocks: make(map[int]*streamBlock)}
 }
 
-// Line consumes one raw SSE line — event/data framing, comments, keep-alives
-// and blank separators included — and returns the IR events it produced
-// (0..n). Malformed data frames are skipped rather than fatal: the rest of
-// the stream usually still parses.
-func (p *UpstreamStreamParser) Line(line string) ([]ir.StreamEvent, error) {
-	switch {
-	case p.stopped, line == "":
-		return nil, nil
-	case strings.HasPrefix(line, ":"):
-		return nil, nil // comment / keep-alive
-	case strings.HasPrefix(line, "event:"):
-		p.eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-		return nil, nil
-	case strings.HasPrefix(line, "data:"):
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
-			return nil, nil // terminal sentinel / empty frame
-		}
-		return p.handleData(payload), nil
-	default:
-		return nil, nil // unknown line; tolerate trailing garbage
-	}
-}
+// Finished reports whether message_stop or an error event ended the stream.
+func (p *UpstreamStreamParser) Finished() bool { return p.finished }
 
-func (p *UpstreamStreamParser) handleData(payload string) []ir.StreamEvent {
+// Event consumes one complete upstream SSE event. name is the event: field
+// ("" when the upstream omits it and puts the type in the data); data is the
+// event's JSON payload. Malformed payloads are an error: a stream that stops
+// making sense must not be forwarded or re-encoded as if it were fine. Once
+// the message ended (message_stop or an error event) everything after it is
+// ignored, so a stray keep-alive or byte cannot spoil a complete message.
+func (p *UpstreamStreamParser) Event(name, data string) ([]ir.StreamEvent, error) {
+	if p.finished {
+		return nil, nil // the message ended; whatever follows is not part of it
+	}
+	data = strings.TrimSpace(data)
+	if data == "" {
+		return nil, nil
+	}
+	if data == "[DONE]" {
+		p.finished = true
+		return nil, nil
+	}
 	var frame struct {
-		Type    string    `json:"type"`
-		Message *struct { // message_start
-			Model string         `json:"model"`
-			Usage *upstreamUsage `json:"usage"`
+		Type    string `json:"type"`
+		Message *struct {
+			Model string       `json:"model"`
+			Usage *streamUsage `json:"usage"`
 		} `json:"message"`
 		Index        int             `json:"index"` // content_block_*
 		ContentBlock json.RawMessage `json:"content_block"`
@@ -471,89 +517,117 @@ func (p *UpstreamStreamParser) handleData(payload string) []ir.StreamEvent {
 			PartialJSON string  `json:"partial_json"`
 			StopReason  *string `json:"stop_reason"`
 		} `json:"delta"`
-		Usage json.RawMessage `json:"usage"` // message_delta (cumulative, authoritative)
+		Usage *streamUsage `json:"usage"` // message_delta (cumulative)
 		Error *struct {
 			Type    string `json:"type"`
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal([]byte(payload), &frame); err != nil {
-		return nil
+	if err := json.Unmarshal([]byte(data), &frame); err != nil {
+		return nil, fmt.Errorf("anthropic: malformed stream event: %w", err)
 	}
 	etype := frame.Type
 	if etype == "" {
-		etype = p.eventName
+		etype = name
 	}
 	switch etype {
 	case "message_start":
 		if frame.Message == nil {
-			return nil
+			return nil, nil
 		}
-		return []ir.StreamEvent{{Kind: ir.EvStart, Model: frame.Message.Model}}
+		var out []ir.StreamEvent
+		if frame.Message.Model != "" {
+			out = append(out, ir.StreamEvent{Kind: ir.EvStart, Model: frame.Message.Model})
+		}
+		if frame.Message.Usage != nil {
+			p.usage = ir.Usage{}
+			frame.Message.Usage.merge(&p.usage)
+			p.haveUsage = true
+			out = append(out, ir.StreamEvent{Kind: ir.EvUsage, Usage: p.usage})
+		}
+		return out, nil
 	case "content_block_start":
 		var blk struct {
-			Type string `json:"type"`
-			ID   string `json:"id"`
-			Name string `json:"name"`
+			Type  string          `json:"type"`
+			ID    string          `json:"id"`
+			Name  string          `json:"name"`
+			Input json.RawMessage `json:"input"`
 		}
-		_ = json.Unmarshal(frame.ContentBlock, &blk)
-		p.blocks[frame.Index] = &streamBlock{kind: blk.Type, toolID: blk.ID, toolName: blk.Name}
+		if err := json.Unmarshal(frame.ContentBlock, &blk); err != nil {
+			return nil, fmt.Errorf("anthropic: malformed content_block_start: %w", err)
+		}
+		sb := &streamBlock{kind: blk.Type, toolID: blk.ID, toolName: blk.Name}
 		if blk.Type == "tool_use" {
-			return []ir.StreamEvent{{Kind: ir.EvToolStart, ToolID: blk.ID, ToolName: blk.Name}}
+			sb.input = compactArgs(blk.Input)
 		}
-		return nil
+		p.blocks[frame.Index] = sb
+		if blk.Type == "tool_use" {
+			id := blk.ID
+			if id == "" {
+				id = newToolUseID()
+				sb.toolID = id
+			}
+			return []ir.StreamEvent{{Kind: ir.EvToolStart, ToolID: id, ToolName: blk.Name}}, nil
+		}
+		return nil, nil
 	case "content_block_delta":
 		if frame.Delta == nil {
-			return nil
+			return nil, nil
 		}
 		switch frame.Delta.Type {
 		case "text_delta":
-			return []ir.StreamEvent{{Kind: ir.EvTextDelta, Text: frame.Delta.Text}}
+			return []ir.StreamEvent{{Kind: ir.EvTextDelta, Text: frame.Delta.Text}}, nil
 		case "thinking_delta":
-			return []ir.StreamEvent{{Kind: ir.EvThinkingDelta, Text: frame.Delta.Thinking}}
+			return []ir.StreamEvent{{Kind: ir.EvThinkingDelta, Text: frame.Delta.Thinking}}, nil
 		case "input_json_delta":
 			if blk := p.blocks[frame.Index]; blk != nil && blk.kind == "tool_use" {
-				return []ir.StreamEvent{{Kind: ir.EvToolDelta, ToolID: blk.toolID, Text: frame.Delta.PartialJSON}}
+				blk.deltas++
+				return []ir.StreamEvent{{Kind: ir.EvToolDelta, ToolID: blk.toolID, Text: frame.Delta.PartialJSON}}, nil
 			}
-			return nil
+			return nil, nil
 		default: // signature_delta and future kinds
-			return nil
+			return nil, nil
 		}
 	case "content_block_stop":
 		blk := p.blocks[frame.Index]
 		delete(p.blocks, frame.Index)
-		if blk != nil && blk.kind == "tool_use" {
-			return []ir.StreamEvent{{Kind: ir.EvToolEnd, ToolID: blk.toolID}}
+		if blk == nil || blk.kind != "tool_use" {
+			return nil, nil
 		}
-		return nil
+		var out []ir.StreamEvent
+		// A tool call whose arguments came whole in content_block_start and
+		// never as fragments: deliver them now, before the call closes.
+		if blk.deltas == 0 && blk.input != "" && blk.input != "{}" {
+			out = append(out, ir.StreamEvent{Kind: ir.EvToolDelta, ToolID: blk.toolID, Text: blk.input})
+		}
+		return append(out, ir.StreamEvent{Kind: ir.EvToolEnd, ToolID: blk.toolID}), nil
 	case "message_delta":
 		var out []ir.StreamEvent
-		if len(frame.Usage) > 0 && string(frame.Usage) != "null" {
-			var u upstreamUsage
-			if err := json.Unmarshal(frame.Usage, &u); err == nil {
-				out = append(out, ir.StreamEvent{Kind: ir.EvUsage, Usage: u.toIR()})
-			}
+		if frame.Usage != nil {
+			frame.Usage.merge(&p.usage)
+			p.haveUsage = true
+			out = append(out, ir.StreamEvent{Kind: ir.EvUsage, Usage: p.usage})
 		}
 		if frame.Delta != nil && frame.Delta.StopReason != nil {
 			out = append(out, ir.StreamEvent{Kind: ir.EvFinish, Finish: finishToIR(*frame.Delta.StopReason)})
 		}
-		return out
+		return out, nil
 	case "message_stop":
-		p.stopped = true
-		return nil
+		p.finished = true
+		return nil, nil
 	case "error":
+		p.finished = true
 		if frame.Error == nil {
-			return nil
+			return nil, errors.New("anthropic: error event without an error object")
 		}
 		ue := classifyUpstreamError(frame.Error.Type, "", frame.Error.Message)
 		return []ir.StreamEvent{{
 			Kind:       ir.EvError,
 			ErrCode:    ue.Kind,
 			ErrMsg:     ue.Message,
-			Retryable:  ue.Retryable,
 			HTTPStatus: ue.Status,
-		}}
+		}}, nil
 	default: // ping and future event kinds
-		return nil
+		return nil, nil
 	}
 }

@@ -2,6 +2,7 @@ package ir
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -25,21 +26,45 @@ func TestPartJSONRoundtrip(t *testing.T) {
 	}
 }
 
-func TestUsageAdd(t *testing.T) {
-	u := Usage{InputTokens: 10, OutputTokens: 5}
-	u.Add(Usage{InputTokens: 1, OutputTokens: 2, CacheReadTokens: 3, ReasoningTokens: 4})
-	want := Usage{InputTokens: 11, OutputTokens: 7, CacheReadTokens: 3, ReasoningTokens: 4}
-	if u != want {
-		t.Fatalf("Add mismatch: %+v vs %+v", u, want)
+func TestUsageTotal(t *testing.T) {
+	u := Usage{InputTokens: 10, OutputTokens: 5, CacheReadTokens: 3, ReasoningTokens: 4}
+	if got := u.Total(); got != 15 {
+		t.Fatalf("Total = %d, want 15: cache and reasoning tokens are carve-outs", got)
 	}
-	if got := u.Total(); got != 18 {
-		t.Fatalf("Total = %d, want 18", got)
+}
+
+func TestRequestText(t *testing.T) {
+	yes := true
+	r := Request{
+		Messages: []Message{
+			{Role: RoleSystem, Content: []Part{{Type: PartText, Text: "12345"}}},
+			{Role: RoleUser, Content: []Part{{Type: PartText, Text: "ab"}, {Type: PartImage, ImageURL: "data:image/png;base64,AAAA"}}},
+		},
+		Tools: []Tool{{Name: "f", Description: "dd", ParametersJSON: json.RawMessage(`{"type":"object"}`), Strict: &yes}},
+	}
+	got := r.Text()
+	// Every text, tool name, description and schema is present once; the
+	// base64 image payload is not natural language and is left out.
+	if strings.Contains(got, "base64") || !strings.Contains(got, "12345") || !strings.Contains(got, "ab\n") ||
+		!strings.Contains(got, "f\ndd\n{\"type\":\"object\"}") {
+		t.Fatalf("Text() = %q", got)
 	}
 }
 
 func TestUpstreamErrorMessage(t *testing.T) {
-	e := &UpstreamError{Status: 429, Kind: ErrRateLimited, Message: "slow down", Retryable: true}
-	if e.Error() == "" {
-		t.Fatal("empty error string")
+	e := &UpstreamError{Status: 429, Kind: ErrRateLimited, Message: "slow down", RetryAfterSec: 7}
+	if e.Error() != "upstream rate_limited: slow down" {
+		t.Fatalf("Error() = %q", e.Error())
+	}
+}
+
+func TestUnsupportedErr(t *testing.T) {
+	r := Request{Unsupported: []string{"tools[type=web_search]", "n > 1"}}
+	err := r.UnsupportedErr("Anthropic Messages")
+	if err == nil || err.Error() != "cannot translate to the Anthropic Messages protocol: unsupported tools[type=web_search], n > 1" {
+		t.Fatalf("UnsupportedErr = %v", err)
+	}
+	if err := (&Request{}).UnsupportedErr("Anthropic Messages"); err != nil {
+		t.Fatalf("translatable request refused: %v", err)
 	}
 }

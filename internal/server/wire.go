@@ -1,64 +1,62 @@
 package server
 
 import (
-	"context"
 	"net/http"
 
 	"kleinia.io/llmgw/internal/codec/anthropic"
 	"kleinia.io/llmgw/internal/codec/openaichat"
 	"kleinia.io/llmgw/internal/codec/openairesponses"
-	"kleinia.io/llmgw/internal/ir"
 )
 
 // WireDefault returns the default codec wiring: client formats chat /
-// responses / anthropic, upstream types openai (chat-completions transport)
-// and anthropic (messages transport).
+// responses / anthropic, upstream types openai (chat-completions transport),
+// openai-responses (Responses transport) and anthropic (Messages transport).
+// Each package implements both sides of its protocol, so a request whose
+// client format equals the upstream type is forwarded by that same codec's
+// BuildRaw and every other pairing is translated through the IR.
 func WireDefault() (map[string]ClientCodec, map[string]UpstreamCodec) {
 	clients := map[string]ClientCodec{
 		"chat": {
-			Parse:     openaichat.ParseClientRequest,
-			WriteResp: openaichat.WriteClientResponse,
-			NewEnc: func(w http.ResponseWriter) StreamEncoder {
-				return openaichat.NewClientStreamEncoder(w)
-			},
-			WriteErr: openaichat.WriteClientError,
+			Parse:            openaichat.ParseClientRequest,
+			WriteResp:        openaichat.WriteClientResponse,
+			NewEnc:           func(w http.ResponseWriter) StreamEncoder { return openaichat.NewClientStreamEncoder(w) },
+			WriteErr:         openaichat.WriteClientError,
+			WriteStreamError: openaichat.WriteClientStreamError,
 		},
 		"responses": {
-			Parse:     openairesponses.ParseClientRequest,
-			WriteResp: openairesponses.WriteClientResponse,
-			NewEnc: func(w http.ResponseWriter) StreamEncoder {
-				return openairesponses.NewClientStreamEncoder(w)
-			},
-			WriteErr: openairesponses.WriteClientError,
+			Parse:            openairesponses.ParseClientRequest,
+			WriteResp:        openairesponses.WriteClientResponse,
+			NewEnc:           func(w http.ResponseWriter) StreamEncoder { return openairesponses.NewClientStreamEncoder(w) },
+			WriteErr:         openairesponses.WriteClientError,
+			WriteStreamError: openairesponses.WriteClientStreamError,
 		},
 		"anthropic": {
-			Parse:     anthropic.ParseClientRequest,
-			WriteResp: anthropic.WriteClientResponse,
-			NewEnc: func(w http.ResponseWriter) StreamEncoder {
-				return anthropic.NewClientStreamEncoder(w)
-			},
-			WriteErr: anthropic.WriteClientError,
+			Parse:            anthropic.ParseClientRequest,
+			WriteResp:        anthropic.WriteClientResponse,
+			NewEnc:           func(w http.ResponseWriter) StreamEncoder { return anthropic.NewClientStreamEncoder(w) },
+			WriteErr:         anthropic.WriteClientError,
+			WriteStreamError: anthropic.WriteClientStreamError,
 		},
 	}
 	upstreams := map[string]UpstreamCodec{
 		"openai": {
-			Build: func(ctx context.Context, baseURL, apiKey, model string, req ir.Request, stream bool) (*http.Request, error) {
-				return openaichat.BuildUpstreamRequest(ctx, baseURL, apiKey, model, req, stream)
-			},
+			Check:     openaichat.CheckCrossProtocol,
+			Build:     openaichat.BuildUpstreamRequest,
+			BuildRaw:  openaichat.BuildUpstreamRequestRaw,
 			ParseBody: openaichat.ParseUpstreamBody,
 			NewParser: func() StreamParser { return openaichat.NewUpstreamStreamParser() },
 		},
 		"openai-responses": {
-			Build: func(ctx context.Context, baseURL, apiKey, model string, req ir.Request, stream bool) (*http.Request, error) {
-				return openairesponses.BuildUpstreamRequest(ctx, baseURL, apiKey, model, req, stream)
-			},
+			Check:     openairesponses.CheckCrossProtocol,
+			Build:     openairesponses.BuildUpstreamRequest,
+			BuildRaw:  openairesponses.BuildUpstreamRequestRaw,
 			ParseBody: openairesponses.ParseUpstreamBody,
 			NewParser: func() StreamParser { return openairesponses.NewUpstreamStreamParser() },
 		},
 		"anthropic": {
-			Build: func(ctx context.Context, baseURL, apiKey, model string, req ir.Request, stream bool) (*http.Request, error) {
-				return anthropic.BuildUpstreamRequest(ctx, baseURL, apiKey, model, req, stream)
-			},
+			Check:     anthropic.CheckCrossProtocol,
+			Build:     anthropic.BuildUpstreamRequest,
+			BuildRaw:  anthropic.BuildUpstreamRequestRaw,
 			ParseBody: anthropic.ParseUpstreamBody,
 			NewParser: func() StreamParser { return anthropic.NewUpstreamStreamParser() },
 		},

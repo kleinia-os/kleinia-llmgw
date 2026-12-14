@@ -1,8 +1,12 @@
-package server
+// Package pricer maps model aliases to USD prices and estimates the cost of
+// a usage record.
+package pricer
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"sync"
@@ -47,27 +51,35 @@ type Pricer struct {
 	m    map[string]ModelPrice
 }
 
-// LoadPrices reads prices.json; a missing file yields an empty (all-unknown)
-// pricer, which is a valid state.
-func LoadPrices(path string) *Pricer {
+// LoadPrices reads the price table at path. A missing file yields an empty
+// (all-unknown) pricer, which is a valid state; any other read error or a
+// malformed table is returned, because a silently empty table would report
+// every model as unpriced. An empty path gives an in-memory pricer.
+func LoadPrices(path string) (*Pricer, error) {
 	p := &Pricer{path: path, m: map[string]ModelPrice{}}
 	if path == "" {
-		return p
+		return p, nil
 	}
 	b, err := os.ReadFile(path)
-	if err != nil {
-		return p
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return p, nil
+	case err != nil:
+		return nil, fmt.Errorf("prices: read %s: %w", path, err)
 	}
 	var file struct {
 		Models map[string]ModelPrice `json:"models"`
 	}
 	if err := json.Unmarshal(b, &file); err != nil {
-		return p
+		return nil, fmt.Errorf("prices: parse %s: %w", path, err)
 	}
 	for k, v := range file.Models {
+		if err := validate(k, v); err != nil {
+			return nil, fmt.Errorf("prices: %s: %w", path, err)
+		}
 		p.m[k] = v
 	}
-	return p
+	return p, nil
 }
 
 func perMTok(tokens int64, price float64) float64 {
@@ -117,37 +129,64 @@ func (p *Pricer) List() []PricedModel {
 
 func nonNeg(v float64) bool { return v >= 0 }
 
-// Set prices an alias (USD per million tokens; 0 is a valid free price).
-// At least one component must be enabled; use Remove to unprice.
-// The update is live immediately and persisted when a path is configured.
-func (p *Pricer) Set(alias string, mp ModelPrice) error {
+// validate rejects an alias with no enabled component or a negative one.
+func validate(alias string, mp ModelPrice) error {
 	if alias == "" {
-		return fmt.Errorf("prices: empty alias")
+		return fmt.Errorf("empty alias")
 	}
 	for name, v := range map[string]*float64{
 		"input": mp.InputPerMTok, "output": mp.OutputPerMTok,
 		"cache_read": mp.CacheReadPerMTok, "cache_write": mp.CacheWritePerMTok,
 	} {
-		if v != nil && !nonNeg(*v) {
-			return fmt.Errorf("prices: negative %s value for %q", name, alias)
+		if v != nil && (!nonNeg(*v) || math.IsNaN(*v) || math.IsInf(*v, 0)) {
+			return fmt.Errorf("negative or non-finite %s value for %q", name, alias)
 		}
 	}
 	if mp.InputPerMTok == nil && mp.OutputPerMTok == nil &&
 		mp.CacheReadPerMTok == nil && mp.CacheWritePerMTok == nil {
-		return fmt.Errorf("prices: %q has no enabled component", alias)
+		return fmt.Errorf("%q has no enabled component", alias)
+	}
+	return nil
+}
+
+// Set prices an alias (USD per million tokens; 0 is a valid free price).
+// At least one component must be enabled; use Remove to unprice.
+// The table is persisted first; the update becomes live only once the
+// persisted copy matches, so callers never see a change that is gone after
+// a restart.
+func (p *Pricer) Set(alias string, mp ModelPrice) error {
+	if err := validate(alias, mp); err != nil {
+		return fmt.Errorf("prices: %w", err)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	prev, had := p.m[alias]
 	p.m[alias] = mp
-	return p.saveLocked()
+	if err := p.saveLocked(); err != nil {
+		if had {
+			p.m[alias] = prev
+		} else {
+			delete(p.m, alias)
+		}
+		return fmt.Errorf("prices: persist %s: %w", p.path, err)
+	}
+	return nil
 }
 
-// Remove clears an alias's pricing (cost goes back to unknown).
+// Remove clears an alias's pricing (cost goes back to unknown), persisting
+// the change under the same rule as Set.
 func (p *Pricer) Remove(alias string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	prev, had := p.m[alias]
 	delete(p.m, alias)
-	return p.saveLocked()
+	if err := p.saveLocked(); err != nil {
+		if had {
+			p.m[alias] = prev
+		}
+		return fmt.Errorf("prices: persist %s: %w", p.path, err)
+	}
+	return nil
 }
 
 // saveLocked writes the table atomically (caller holds mu).
@@ -162,7 +201,7 @@ func (p *Pricer) saveLocked() error {
 		return err
 	}
 	tmp := p.path + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, p.path)

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop.org//PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+
+  <vendor>Kleinia Project</vendor>
+  <vendor_url>https://kleinia.io</vendor_url>
+
+  <!--
+    The daemon runs as the system user llmgw and asks polkit about the
+    caller of every mutating method; that caller is another identity. polkit
+    accepts such a question only from root or from an identity named as the
+    action's owner.
+  -->
+
+  <action id="io.kleinia.llmgw.manage">
+    <description>Change model gateway configuration</description>
+    <description xml:lang="zh_CN">更改模型网关配置</description>
+    <message>Authentication is required to change the model gateway configuration (upstream sources, app keys and their limits, model prices)</message>
+    <message xml:lang="zh_CN">更改模型网关配置（上游模型源、应用密钥及其限额、模型单价）需要认证</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:llmgw</annotate>
+  </action>
+
+  <action id="io.kleinia.llmgw.grant">
+    <description>Issue model gateway API keys</description>
+    <description xml:lang="zh_CN">签发模型网关 API 密钥</description>
+    <message>Authentication is required to issue a model gateway API key</message>
+    <message xml:lang="zh_CN">签发模型网关 API 密钥需要认证</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:llmgw</annotate>
+  </action>
+
+</policyconfig>

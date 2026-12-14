@@ -2,6 +2,7 @@ package openairesponses
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
@@ -45,9 +46,10 @@ func eventCounts(names []string) map[string]int {
 }
 
 // runStream feeds events to a fresh encoder and applies the invariants that
-// hold for every Responses stream: sequence_number contiguous from 0, and
-// every output_item.added paired with an output_item.done for the same
-// output_index and item id.
+// hold for every Responses stream: sequence_number contiguous from 0, every
+// output_item.added paired with an output_item.done for the same
+// output_index and item id, and message items numbering their content parts
+// from 0 with every content_part.added paired with a content_part.done.
 func runStream(t *testing.T, evs []ir.StreamEvent, finish ir.Finish) (*httptest.ResponseRecorder, []string, []map[string]any) {
 	t.Helper()
 	rec := httptest.NewRecorder()
@@ -87,6 +89,25 @@ func runStream(t *testing.T, evs []ir.StreamEvent, finish ir.Finish) (*httptest.
 		if a["item"].(map[string]any)["id"] != d["item"].(map[string]any)["id"] {
 			t.Fatalf("output_index %v: added item id %v != done item id %v",
 				idx, a["item"].(map[string]any)["id"], d["item"].(map[string]any)["id"])
+		}
+	}
+	partsAdded := map[string]int{}
+	partsDone := map[string]int{}
+	for i, name := range names {
+		id, _ := datas[i]["item_id"].(string)
+		switch name {
+		case "response.content_part.added":
+			partsAdded[id]++
+			if got := int(datas[i]["content_index"].(float64)); got != partsAdded[id]-1 {
+				t.Fatalf("item %s: content_part.added content_index = %d, want %d", id, got, partsAdded[id]-1)
+			}
+		case "response.content_part.done":
+			partsDone[id]++
+		}
+	}
+	for id, n := range partsAdded {
+		if partsDone[id] != n {
+			t.Fatalf("item %s: %d content parts added, %d done", id, n, partsDone[id])
 		}
 	}
 	return rec, names, datas
@@ -374,7 +395,9 @@ func TestStreamToolDeltaFallbacks(t *testing.T) {
 	}
 }
 
-func TestStreamErrorMidStream(t *testing.T) {
+// After EvError the stream ends with response.failed carrying response.error
+// and the partial output; neither further events nor Close append anything.
+func TestStreamNothingAfterError(t *testing.T) {
 	rec := httptest.NewRecorder()
 	enc := NewClientStreamEncoder(rec)
 	enc.Emit(ir.StreamEvent{Kind: ir.EvStart, Model: "m"})
@@ -382,15 +405,13 @@ func TestStreamErrorMidStream(t *testing.T) {
 	if err := enc.Emit(ir.StreamEvent{Kind: ir.EvError, ErrCode: "upstream_error", ErrMsg: "boom"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := enc.Close(ir.FinishStop); err != nil {
-		t.Fatal(err)
-	}
-	names, datas := parseSSE(t, rec.Body.String())
+	afterFailure := rec.Body.String()
+	names, datas := parseSSE(t, afterFailure)
 	if names[len(names)-1] != "response.failed" {
 		t.Fatalf("names = %v", names)
 	}
-	if eventCounts(names)["response.completed"] != 0 {
-		t.Fatal("no response.completed after failure")
+	if eventCounts(names)["response.failed"] != 1 || eventCounts(names)["response.completed"] != 0 {
+		t.Fatalf("event counts = %v", eventCounts(names))
 	}
 	resp := datas[len(datas)-1]["response"].(map[string]any)
 	if resp["status"] != "failed" {
@@ -402,6 +423,218 @@ func TestStreamErrorMidStream(t *testing.T) {
 	}
 	if len(resp["output"].([]any)) != 1 {
 		t.Fatalf("failed response should carry partial output: %v", resp["output"])
+	}
+
+	for _, ev := range []ir.StreamEvent{
+		{Kind: ir.EvTextDelta, Text: "late"},
+		{Kind: ir.EvRefusalDelta, Text: "late"},
+		{Kind: ir.EvThinkingDelta, Text: "late"},
+		{Kind: ir.EvToolStart, ToolID: "c1", ToolName: "f"},
+		{Kind: ir.EvUsage, Usage: ir.Usage{InputTokens: 1}},
+		{Kind: ir.EvFinish, Finish: ir.FinishStop},
+		{Kind: ir.EvError, ErrCode: "again", ErrMsg: "again"},
+	} {
+		if err := enc.Emit(ev); err != nil {
+			t.Fatalf("emit after failure: %v", err)
+		}
+	}
+	if err := enc.Close(ir.FinishStop); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.Close(ir.FinishLength); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Body.String() != afterFailure {
+		t.Fatalf("bytes written after response.failed:\n%s", rec.Body.String()[len(afterFailure):])
+	}
+}
+
+// A refusal streams as its own content part of the message item, with the
+// bookkeeping OpenAI emits for refusal parts: content_part.added carrying a
+// refusal part, response.refusal.delta per fragment, response.refusal.done,
+// content_part.done.
+func TestStreamRefusal(t *testing.T) {
+	_, names, datas := runStream(t, []ir.StreamEvent{
+		{Kind: ir.EvStart, Model: "m"},
+		{Kind: ir.EvRefusalDelta, Text: "I can't"},
+		{Kind: ir.EvRefusalDelta, Text: " help with that."},
+	}, ir.FinishStop)
+	want := []string{
+		"response.created", "response.in_progress",
+		"response.output_item.added", "response.content_part.added",
+		"response.refusal.delta", "response.refusal.delta",
+		"response.refusal.done", "response.content_part.done", "response.output_item.done",
+		"response.completed",
+	}
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("names = %v", names)
+	}
+	msgID := datas[2]["item"].(map[string]any)["id"]
+	if added := datas[2]["item"].(map[string]any); added["type"] != "message" || added["status"] != "in_progress" {
+		t.Fatalf("added message item = %v", added)
+	}
+	if added := datas[3]; added["item_id"] != msgID || added["content_index"] != float64(0) ||
+		!is(added["part"], map[string]any{"type": "refusal", "refusal": ""}) {
+		t.Fatalf("content_part.added = %v", added)
+	}
+	if datas[4]["type"] != "response.refusal.delta" || datas[4]["delta"] != "I can't" ||
+		datas[5]["delta"] != " help with that." || datas[5]["content_index"] != float64(0) {
+		t.Fatalf("refusal deltas = %v %v", datas[4], datas[5])
+	}
+	if got := lastData(t, names, datas, "response.refusal.done"); got["refusal"] != "I can't help with that." ||
+		got["content_index"] != float64(0) || got["item_id"] != msgID {
+		t.Fatalf("refusal.done = %v", got)
+	}
+	if got := lastData(t, names, datas, "response.content_part.done"); !is(got["part"],
+		map[string]any{"type": "refusal", "refusal": "I can't help with that."}) {
+		t.Fatalf("content_part.done = %v", got)
+	}
+	doneItem := lastData(t, names, datas, "response.output_item.done")["item"].(map[string]any)
+	if content, ok := doneItem["content"].([]any); !ok || len(content) != 1 ||
+		!is(content[0], map[string]any{"type": "refusal", "refusal": "I can't help with that."}) {
+		t.Fatalf("done message item = %v", doneItem)
+	}
+	resp := lastData(t, names, datas, "response.completed")["response"].(map[string]any)
+	out := resp["output"].([]any)
+	if len(out) != 1 || out[0].(map[string]any)["type"] != "message" ||
+		!is(out[0].(map[string]any)["content"], doneItem["content"]) {
+		t.Fatalf("completed output = %v", out)
+	}
+}
+
+// Text and refusal deltas share one message item: a switch of kind closes
+// the open part (output_text.done, content_part.done) and opens the next
+// content part; the completed item lists the parts in production order.
+func TestStreamTextThenRefusal(t *testing.T) {
+	_, names, datas := runStream(t, []ir.StreamEvent{
+		{Kind: ir.EvStart, Model: "m"},
+		{Kind: ir.EvTextDelta, Text: "Hmm,"},
+		{Kind: ir.EvRefusalDelta, Text: " no."},
+		{Kind: ir.EvTextDelta, Text: " Sorry."},
+	}, ir.FinishStop)
+	want := []string{
+		"response.created", "response.in_progress",
+		"response.output_item.added",
+		"response.content_part.added", "response.output_text.delta",
+		"response.output_text.done", "response.content_part.done",
+		"response.content_part.added", "response.refusal.delta",
+		"response.refusal.done", "response.content_part.done",
+		"response.content_part.added", "response.output_text.delta",
+		"response.output_text.done", "response.content_part.done",
+		"response.output_item.done", "response.completed",
+	}
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("names = %v", names)
+	}
+	if eventCounts(names)["response.output_item.added"] != 1 {
+		t.Fatal("text and refusal must share one message item")
+	}
+	for i, wantIdx := range map[int]float64{3: 0, 7: 1, 11: 2} {
+		if datas[i]["content_index"] != wantIdx {
+			t.Fatalf("event %d: content_index = %v, want %v", i, datas[i]["content_index"], wantIdx)
+		}
+	}
+	if part := datas[7]["part"]; !is(part, map[string]any{"type": "refusal", "refusal": ""}) {
+		t.Fatalf("refusal content_part.added = %v", datas[7])
+	}
+	if text := lastData(t, names, datas, "response.output_text.done"); text["text"] != " Sorry." || text["content_index"] != float64(2) {
+		t.Fatalf("second text part done = %v", text)
+	}
+	doneItem := lastData(t, names, datas, "response.output_item.done")["item"].(map[string]any)
+	wantContent := []any{
+		map[string]any{"type": "output_text", "text": "Hmm,", "annotations": []any{}, "logprobs": []any{}},
+		map[string]any{"type": "refusal", "refusal": " no."},
+		map[string]any{"type": "output_text", "text": " Sorry.", "annotations": []any{}, "logprobs": []any{}},
+	}
+	if !reflect.DeepEqual(doneItem["content"], wantContent) {
+		t.Fatalf("done message content = %v", doneItem["content"])
+	}
+}
+
+// A refusal followed by a tool call closes the message item before the
+// function_call item opens, exactly like text.
+func TestStreamRefusalThenToolCall(t *testing.T) {
+	_, names, _ := runStream(t, []ir.StreamEvent{
+		{Kind: ir.EvStart, Model: "m"},
+		{Kind: ir.EvRefusalDelta, Text: "no"},
+		{Kind: ir.EvToolStart, ToolID: "call_a", ToolName: "fa"},
+		{Kind: ir.EvToolDelta, ToolID: "call_a", Text: "1"},
+		{Kind: ir.EvToolEnd, ToolID: "call_a"},
+	}, ir.FinishStop)
+	want := []string{
+		"response.created", "response.in_progress",
+		"response.output_item.added", "response.content_part.added",
+		"response.refusal.delta", "response.refusal.done", "response.content_part.done", "response.output_item.done",
+		"response.output_item.added",
+		"response.function_call_arguments.delta",
+		"response.function_call_arguments.done", "response.output_item.done",
+		"response.completed",
+	}
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("names = %v", names)
+	}
+}
+
+// WriteClientStreamError emits exactly one response.failed event whose
+// response carries the error object, with the same envelope keys as any
+// other response.
+func TestWriteClientStreamError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	if err := WriteClientStreamError(rec, http.StatusTooManyRequests, ir.ErrRateLimited, "slow down"); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("content-type = %q", ct)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("cache-control = %q", cc)
+	}
+	if !strings.HasSuffix(rec.Body.String(), "\n\n") {
+		t.Fatalf("SSE body must end with a blank line: %q", rec.Body.String())
+	}
+	names, datas := parseSSE(t, rec.Body.String())
+	if !reflect.DeepEqual(names, []string{"response.failed"}) {
+		t.Fatalf("names = %v", names)
+	}
+	d := datas[0]
+	if d["type"] != "response.failed" || d["sequence_number"] != float64(0) {
+		t.Fatalf("event = %v", d)
+	}
+	resp := d["response"].(map[string]any)
+	_, done := writeResponse(t, ir.Response{Model: "m", FinishReason: ir.FinishStop})
+	sameKeys(t, "failed response", resp, done)
+	if resp["object"] != "response" || resp["status"] != "failed" || resp["model"] != "" {
+		t.Fatalf("response = %v", resp)
+	}
+	if id := resp["id"].(string); !strings.HasPrefix(id, "resp_") {
+		t.Fatalf("id = %q", id)
+	}
+	if resp["created_at"].(float64) <= 0 || len(resp["output"].([]any)) != 0 || resp["usage"] != nil {
+		t.Fatalf("response = %v", resp)
+	}
+	if !is(resp["error"], map[string]any{"code": "rate_limited", "message": "slow down"}) {
+		t.Fatalf("error = %v", resp["error"])
+	}
+
+	// 404 reports model_not_found whatever the kind; no kind yields a null code.
+	rec = httptest.NewRecorder()
+	if err := WriteClientStreamError(rec, http.StatusNotFound, ir.ErrNotFound, "no source provides model 'x'"); err != nil {
+		t.Fatal(err)
+	}
+	_, datas = parseSSE(t, rec.Body.String())
+	if e := datas[0]["response"].(map[string]any)["error"]; !is(e, map[string]any{"code": "model_not_found", "message": "no source provides model 'x'"}) {
+		t.Fatalf("404 error = %v", e)
+	}
+	rec = httptest.NewRecorder()
+	if err := WriteClientStreamError(rec, http.StatusBadGateway, "", "all candidate sources failed"); err != nil {
+		t.Fatal(err)
+	}
+	_, datas = parseSSE(t, rec.Body.String())
+	if e := datas[0]["response"].(map[string]any)["error"]; !is(e, map[string]any{"code": nil, "message": "all candidate sources failed"}) {
+		t.Fatalf("kind-less error = %v", e)
 	}
 }
 

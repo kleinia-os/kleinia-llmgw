@@ -11,21 +11,67 @@ import (
 
 // ---- shared test helpers ----
 
+type sseEvent struct {
+	name string
+	data string
+}
+
+// splitSSE splits a recorded SSE body into its (name, data) events the way
+// the server's framer does: blank-line separated, data lines joined.
+func splitSSE(t *testing.T, raw string) []sseEvent {
+	t.Helper()
+	var out []sseEvent
+	for _, block := range strings.Split(raw, "\n\n") {
+		block = strings.TrimRight(block, "\r\n")
+		if strings.TrimSpace(block) == "" {
+			continue
+		}
+		var ev sseEvent
+		var datas []string
+		for _, line := range strings.Split(block, "\n") {
+			line = strings.TrimRight(line, "\r")
+			if strings.HasPrefix(line, ":") {
+				continue
+			}
+			if name, ok := strings.CutPrefix(line, "event:"); ok {
+				ev.name = strings.TrimPrefix(name, " ")
+			}
+			if data, ok := strings.CutPrefix(line, "data:"); ok {
+				datas = append(datas, strings.TrimPrefix(data, " "))
+			}
+		}
+		if len(datas) == 0 {
+			t.Fatalf("malformed SSE block %q", block)
+		}
+		ev.data = strings.Join(datas, "\n")
+		out = append(out, ev)
+	}
+	return out
+}
+
 // feedGoldenStream feeds a golden SSE capture through a fresh parser and
 // returns all IR events.
 func feedGoldenStream(t *testing.T, name string) []ir.StreamEvent {
 	t.Helper()
-	data := readGolden(t, name)
+	evs, finished := feedEvents(t, splitSSE(t, string(readGolden(t, name))))
+	if !finished {
+		t.Fatalf("golden stream %s did not reach its terminal marker", name)
+	}
+	return evs
+}
+
+func feedEvents(t *testing.T, events []sseEvent) ([]ir.StreamEvent, bool) {
+	t.Helper()
 	p := NewUpstreamStreamParser()
 	var evs []ir.StreamEvent
-	for _, line := range strings.Split(string(data), "\n") {
-		got, err := p.Line(line)
+	for _, e := range events {
+		got, err := p.Event(e.name, e.data)
 		if err != nil {
-			t.Fatalf("Line(%q): %v", line, err)
+			t.Fatalf("Event(%s %q): %v", e.name, e.data, err)
 		}
 		evs = append(evs, got...)
 	}
-	return evs
+	return evs, p.Finished()
 }
 
 func countKind(evs []ir.StreamEvent, kind ir.StreamKind) int {
@@ -48,35 +94,15 @@ func joinKind(evs []ir.StreamEvent, kind ir.StreamKind) string {
 	return sb.String()
 }
 
-type sseEvent struct {
-	name string
-	data string
-}
-
-// parseSSE splits a recorded SSE body into its named events.
-func parseSSE(t *testing.T, raw string) []sseEvent {
-	t.Helper()
-	var out []sseEvent
-	for _, block := range strings.Split(raw, "\n\n") {
-		block = strings.TrimSpace(block)
-		if block == "" {
-			continue
+func lastUsage(evs []ir.StreamEvent) (ir.Usage, bool) {
+	var u ir.Usage
+	var ok bool
+	for _, ev := range evs {
+		if ev.Kind == ir.EvUsage {
+			u, ok = ev.Usage, true
 		}
-		var ev sseEvent
-		for _, line := range strings.Split(block, "\n") {
-			if name, ok := strings.CutPrefix(line, "event: "); ok {
-				ev.name = name
-			}
-			if data, ok := strings.CutPrefix(line, "data: "); ok {
-				ev.data = data
-			}
-		}
-		if ev.name == "" || ev.data == "" {
-			t.Fatalf("malformed SSE block %q", block)
-		}
-		out = append(out, ev)
 	}
-	return out
+	return u, ok
 }
 
 // eventNames returns the event-name chain, optionally collapsing
@@ -96,9 +122,9 @@ func equalsSeq(got, want []string) bool {
 	return strings.Join(got, "|") == strings.Join(want, "|")
 }
 
-// ---- upstream stream parser, driven by golden captures ----
+// ---- upstream stream parser ----
 
-func TestUpstreamStreamParserAnthStream(t *testing.T) {
+func TestUpstreamStreamParserGoldenStream(t *testing.T) {
 	raw := string(readGolden(t, "anth_stream.txt"))
 	evs := feedGoldenStream(t, "anth_stream.txt")
 
@@ -118,30 +144,30 @@ func TestUpstreamStreamParserAnthStream(t *testing.T) {
 	if n := countKind(evs, ir.EvToolStart); n != 0 {
 		t.Fatalf("unexpected tool events: %d", n)
 	}
-	// message_start's input estimate (10) must NOT leak; message_delta is
-	// authoritative: final input 34 (+0 cache read), output 100, reasoning 76.
-	if n := countKind(evs, ir.EvUsage); n != 1 {
-		t.Fatalf("usage events = %d, want 1", n)
+	// Usage is reported at message_start (the wire's input estimate, 10)
+	// and again at message_delta; the last report is the authoritative one:
+	// input 34, output 100, reasoning 76.
+	if got := countKind(evs, ir.EvUsage); got != 2 {
+		t.Fatalf("usage events = %d, want 2", got)
 	}
-	var usage *ir.Usage
+	if usage, _ := lastUsage(evs); usage != (ir.Usage{InputTokens: 34, OutputTokens: 100, ReasoningTokens: 76}) {
+		t.Fatalf("final usage = %+v", usage)
+	}
+	var finishes int
 	for _, ev := range evs {
-		if ev.Kind == ir.EvUsage {
-			usage = &ev.Usage
+		if ev.Kind == ir.EvFinish {
+			finishes++
+			if ev.Finish != ir.FinishStop {
+				t.Fatalf("finish = %q, want stop", ev.Finish)
+			}
 		}
 	}
-	if usage == nil || *usage != (ir.Usage{InputTokens: 34, OutputTokens: 100, ReasoningTokens: 76}) {
-		t.Fatalf("usage = %+v", usage)
-	}
-	if n := countKind(evs, ir.EvFinish); n != 1 {
-		t.Fatalf("finish events = %d, want 1", n)
-	}
-	last := evs[len(evs)-1]
-	if last.Kind != ir.EvFinish || last.Finish != ir.FinishStop {
-		t.Fatalf("last event = %+v, want EvFinish stop", last)
+	if finishes != 1 {
+		t.Fatalf("finish events = %d, want 1", finishes)
 	}
 }
 
-func TestUpstreamStreamParserAnthToolsStream(t *testing.T) {
+func TestUpstreamStreamParserGoldenToolsStream(t *testing.T) {
 	raw := string(readGolden(t, "anth_tools_stream.txt"))
 	evs := feedGoldenStream(t, "anth_tools_stream.txt")
 
@@ -179,21 +205,18 @@ func TestUpstreamStreamParserAnthToolsStream(t *testing.T) {
 		t.Fatalf("unexpected text deltas: %d", n)
 	}
 	// final usage: wire input 46 + cache read 256 = IR 302; output 53.
-	var usage ir.Usage
-	var finish ir.Finish
+	usage, ok := lastUsage(evs)
+	if !ok || usage != (ir.Usage{InputTokens: 302, OutputTokens: 53, CacheReadTokens: 256, ReasoningTokens: 14}) {
+		t.Fatalf("usage = %+v (reported: %v)", usage, ok)
+	}
+	finishedWith := ir.Finish("")
 	for _, ev := range evs {
-		if ev.Kind == ir.EvUsage {
-			usage = ev.Usage
-		}
 		if ev.Kind == ir.EvFinish {
-			finish = ev.Finish
+			finishedWith = ev.Finish
 		}
 	}
-	if usage != (ir.Usage{InputTokens: 302, OutputTokens: 53, CacheReadTokens: 256, ReasoningTokens: 14}) {
-		t.Fatalf("usage = %+v", usage)
-	}
-	if finish != ir.FinishToolCalls {
-		t.Fatalf("finish = %q", finish)
+	if finishedWith != ir.FinishToolCalls {
+		t.Fatalf("finish = %q", finishedWith)
 	}
 	// tool_end must arrive after the last tool delta
 	var lastDelta, endIdx int
@@ -211,64 +234,162 @@ func TestUpstreamStreamParserAnthToolsStream(t *testing.T) {
 }
 
 func TestUpstreamStreamParserFraming(t *testing.T) {
-	p := NewUpstreamStreamParser()
-	var evs []ir.StreamEvent
-	feed := func(lines ...string) {
-		t.Helper()
-		for _, line := range lines {
-			got, err := p.Line(line)
-			if err != nil {
-				t.Fatalf("Line(%q): %v", line, err)
-			}
-			evs = append(evs, got...)
-		}
+	events := []sseEvent{
+		{"message_start", `{"type":"message_start","message":{"model":"m","usage":{"input_tokens":5,"output_tokens":0}}}`},
+		{"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t0","name":"f","input":{}}}`},
+		// data-only frames: the type lives in the payload, there is no event: line
+		{"", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}`},
+		{"", `{"type":"content_block_stop","index":0}`},
+		{"message_delta", `{"type":"message_delta","usage":{"input_tokens":10,"cache_read_input_tokens":4,"output_tokens":7},"delta":{"stop_reason":"max_tokens"}}`},
+		{"message_stop", `{"type":"message_stop"}`},
+		// after message_stop: a stray delta, a sentinel and garbage — none of it
+		// is part of the message, none of it may spoil the finished stream
+		{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`},
+		{"", `[DONE]`},
+		{"", `this is not json`},
+		{"ping", `{"type":"ping"}`},
 	}
-	feed(
-		": openai-ish comment",
-		"",
-		"event: message_start",
-		`data: {"type":"message_start","message":{"model":"m","usage":{"input_tokens":5,"output_tokens":0}}}`,
-		"",
-		"event: content_block_start",
-		`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t0","name":"f","input":{}}}`,
-		`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}`,
-		`data: {"type":"content_block_stop","index":0}`,
-		`data: {"type":"message_delta","usage":{"input_tokens":10,"cache_read_input_tokens":4,"output_tokens":7},"delta":{"stop_reason":"max_tokens"}}`,
-		`data: {"type":"message_stop"}`,
-		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}`, // after stop: ignored
-		`data: [DONE]`,
-		"data: this is not json",
-		"event: ping",
-		`data: {"type":"ping"}`,
-	)
-	// start, tool_start, tool_delta, tool_end, usage, finish — and nothing
-	// from the post-message_stop message_delta, [DONE] or the garbage lines.
-	if len(evs) != 6 {
+	evs, finished := feedEvents(t, events)
+	if !finished {
+		t.Fatal("stream not reported as finished after message_stop")
+	}
+	// start, usage, tool_start, tool_delta, tool_end, usage, finish
+	if len(evs) != 7 {
 		t.Fatalf("events = %+v", evs)
 	}
 	if evs[0].Kind != ir.EvStart || evs[0].Model != "m" {
 		t.Fatalf("ev0 = %+v", evs[0])
 	}
-	if evs[1].Kind != ir.EvToolStart || evs[1].ToolID != "t0" || evs[1].ToolName != "f" {
+	if evs[1].Kind != ir.EvUsage || evs[1].Usage != (ir.Usage{InputTokens: 5}) {
 		t.Fatalf("ev1 = %+v", evs[1])
 	}
-	if evs[2].Kind != ir.EvToolDelta || evs[2].ToolID != "t0" || evs[2].Text != "{}" {
+	if evs[2].Kind != ir.EvToolStart || evs[2].ToolID != "t0" || evs[2].ToolName != "f" {
 		t.Fatalf("ev2 = %+v", evs[2])
 	}
-	if evs[3].Kind != ir.EvToolEnd || evs[3].ToolID != "t0" {
+	if evs[3].Kind != ir.EvToolDelta || evs[3].ToolID != "t0" || evs[3].Text != "{}" {
 		t.Fatalf("ev3 = %+v", evs[3])
 	}
-	if evs[4].Kind != ir.EvUsage || evs[4].Usage.InputTokens != 14 || evs[4].Usage.CacheReadTokens != 4 {
+	if evs[4].Kind != ir.EvToolEnd || evs[4].ToolID != "t0" {
 		t.Fatalf("ev4 = %+v", evs[4])
 	}
-	if evs[5].Kind != ir.EvFinish || evs[5].Finish != ir.FinishLength {
+	if evs[5].Kind != ir.EvUsage || evs[5].Usage.InputTokens != 14 || evs[5].Usage.CacheReadTokens != 4 || evs[5].Usage.OutputTokens != 7 {
 		t.Fatalf("ev5 = %+v", evs[5])
 	}
-	// message_delta without usage yields only the finish event
-	q := NewUpstreamStreamParser()
-	got, err := q.Line(`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}`)
-	if err != nil || len(got) != 1 || got[0].Kind != ir.EvFinish || got[0].Finish != ir.FinishToolCalls {
-		t.Fatalf("usage-less message_delta = %+v (%v)", got, err)
+	if evs[6].Kind != ir.EvFinish || evs[6].Finish != ir.FinishLength {
+		t.Fatalf("ev6 = %+v", evs[6])
+	}
+}
+
+func TestUpstreamStreamParserMalformedEventIsAnError(t *testing.T) {
+	p := NewUpstreamStreamParser()
+	if _, err := p.Event("message_start", `{not json`); err == nil {
+		t.Fatal("malformed payload accepted")
+	}
+	if p.Finished() {
+		t.Fatal("a malformed event is not a terminal marker")
+	}
+	// A body that only looks like a stream (a non-JSON keep-alive payload)
+	// must fail loudly rather than be forwarded as a healthy stream.
+	if _, err := p.Event("", `{"type":"content_block_start","index":"zero"}`); err == nil {
+		t.Fatal("structurally invalid payload accepted")
+	}
+}
+
+func TestUpstreamStreamParserMergesUsageAcrossEvents(t *testing.T) {
+	// message_start carries the input side, message_delta only the
+	// cumulative output count: the final report must keep both.
+	events := []sseEvent{
+		{"message_start", `{"type":"message_start","message":{"model":"m","usage":{"input_tokens":1200,"cache_creation_input_tokens":100,"cache_read_input_tokens":800,"output_tokens":1}}}`},
+		{"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`},
+		{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`},
+		{"message_delta", `{"type":"message_delta","usage":{"output_tokens":40},"delta":{"stop_reason":"end_turn"}}`},
+		{"message_stop", `{"type":"message_stop"}`},
+	}
+	evs, _ := feedEvents(t, events)
+	// IR input re-includes cache reads: 1200 + 800.
+	want := ir.Usage{InputTokens: 2000, OutputTokens: 40, CacheReadTokens: 800, CacheWriteTokens: 100}
+	if got := countKind(evs, ir.EvUsage); got != 2 {
+		t.Fatalf("usage events = %d, want one per usage-bearing event", got)
+	}
+	if usage, _ := lastUsage(evs); usage != want {
+		t.Fatalf("merged usage = %+v, want %+v", usage, want)
+	}
+}
+
+func TestUpstreamStreamParserToolInputWithoutDeltas(t *testing.T) {
+	// Some upstreams open the tool block with the complete input object and
+	// never send input_json_delta fragments.
+	events := []sseEvent{
+		{"message_start", `{"type":"message_start","message":{"model":"m"}}`},
+		{"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"alpha","input":{"city":"Paris","unit":"c"}}}`},
+		{"content_block_stop", `{"type":"content_block_stop","index":0}`},
+		{"content_block_stop", `{"type":"content_block_stop","index":7}`}, // unknown index: nothing to close
+		{"message_delta", `{"type":"message_delta","usage":{"output_tokens":30},"delta":{"stop_reason":"tool_use"}}`},
+		{"message_stop", `{"type":"message_stop"}`},
+	}
+	evs, finished := feedEvents(t, events)
+	var args string
+	var start, end int
+	for _, ev := range evs {
+		switch ev.Kind {
+		case ir.EvToolStart:
+			start++
+			if ev.ToolID != "toolu_1" || ev.ToolName != "alpha" {
+				t.Fatalf("tool start = %+v", ev)
+			}
+		case ir.EvToolDelta:
+			args += ev.Text
+		case ir.EvToolEnd:
+			end++
+		}
+	}
+	if start != 1 || end != 1 || args != `{"city":"Paris","unit":"c"}` {
+		t.Fatalf("start=%d end=%d args=%q", start, end, args)
+	}
+	if !finished {
+		t.Fatal("not finished")
+	}
+}
+
+func TestUpstreamStreamParserToolUseWithoutIDGetsOne(t *testing.T) {
+	p := NewUpstreamStreamParser()
+	evs, err := p.Event("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"f","input":{}}}`)
+	if err != nil || len(evs) != 1 || evs[0].Kind != ir.EvToolStart {
+		t.Fatalf("events = %+v, %v", evs, err)
+	}
+	if !strings.HasPrefix(evs[0].ToolID, "toolu_") || len(evs[0].ToolID) != len("toolu_")+24 {
+		t.Fatalf("synthesized id = %q", evs[0].ToolID)
+	}
+	if evs, _ = p.Event("", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}`); len(evs) != 1 || evs[0].ToolID != pToolID(evs) {
+		t.Fatalf("delta not routed to the synthesized id: %+v", evs)
+	}
+}
+
+func pToolID(evs []ir.StreamEvent) string { return evs[0].ToolID }
+
+func TestUpstreamStreamParserErrorEventEndsTheStream(t *testing.T) {
+	for _, tc := range []struct {
+		data     string
+		wantKind string
+		status   int
+	}{
+		{`{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`, ir.ErrUpstream, 529},
+		{`{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`, ir.ErrRateLimited, 429},
+	} {
+		p := NewUpstreamStreamParser()
+		evs, err := p.Event("error", tc.data)
+		if err != nil || len(evs) != 1 || evs[0].Kind != ir.EvError {
+			t.Fatalf("events = %+v, %v", evs, err)
+		}
+		if evs[0].ErrCode != tc.wantKind || evs[0].HTTPStatus != tc.status {
+			t.Fatalf("error event = %+v", evs[0])
+		}
+		if !p.Finished() {
+			t.Fatal("an error event is a terminal marker")
+		}
+	}
+	if _, err := NewUpstreamStreamParser().Event("error", `{"type":"error"}`); err == nil {
+		t.Fatal("error event without an error object accepted")
 	}
 }
 
@@ -289,7 +410,7 @@ func TestClientStreamEncoderLazyOpen(t *testing.T) {
 	if err := enc.Emit(ir.StreamEvent{Kind: ir.EvStart, Model: "test-model"}); err != nil {
 		t.Fatal(err)
 	}
-	evs := parseSSE(t, rec.Body.String())
+	evs := splitSSE(t, rec.Body.String())
 	if len(evs) != 1 || evs[0].name != "message_start" {
 		t.Fatalf("events = %+v", evs)
 	}
@@ -317,11 +438,76 @@ func TestClientStreamEncoderLazyOpen(t *testing.T) {
 	if m.Usage.InputTokens != 0 || m.Usage.OutputTokens != 0 {
 		t.Fatalf("message_start usage = %+v", m.Usage)
 	}
+	// The message id is also the request id the client can quote.
+	if rid := rec.Header().Get("request-id"); rid != m.ID {
+		t.Fatalf("request-id header = %q, message id %q", rid, m.ID)
+	}
+}
+
+// runEncoder feeds steps to a fresh encoder, closes it and returns the
+// recorded events.
+func runEncoder(t *testing.T, steps []ir.StreamEvent, finish ir.Finish) []sseEvent {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	enc := NewClientStreamEncoder(rec)
+	for _, ev := range steps {
+		if err := enc.Emit(ev); err != nil {
+			t.Fatalf("Emit(%v): %v", ev, err)
+		}
+	}
+	if err := enc.Close(finish); err != nil {
+		t.Fatal(err)
+	}
+	return splitSSE(t, rec.Body.String())
+}
+
+type blockStart struct {
+	Index        int `json:"index"`
+	ContentBlock struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
+		Text string `json:"text"`
+	} `json:"content_block"`
+}
+
+type blockDelta struct {
+	Index int `json:"index"`
+	Delta struct {
+		Type        string `json:"type"`
+		Text        string `json:"text"`
+		Thinking    string `json:"thinking"`
+		PartialJSON string `json:"partial_json"`
+	} `json:"delta"`
+}
+
+func collect(t *testing.T, evs []sseEvent) ([]blockStart, []blockDelta, map[string]json.RawMessage) {
+	t.Helper()
+	var starts []blockStart
+	var deltas []blockDelta
+	named := map[string]json.RawMessage{}
+	for _, ev := range evs {
+		switch ev.name {
+		case "content_block_start":
+			var bs blockStart
+			if err := json.Unmarshal([]byte(ev.data), &bs); err != nil {
+				t.Fatal(err)
+			}
+			starts = append(starts, bs)
+		case "content_block_delta":
+			var d blockDelta
+			if err := json.Unmarshal([]byte(ev.data), &d); err != nil {
+				t.Fatal(err)
+			}
+			deltas = append(deltas, d)
+		case "message_delta", "message_stop":
+			named[ev.name] = json.RawMessage(ev.data)
+		}
+	}
+	return starts, deltas, named
 }
 
 func TestClientStreamEncoderBlocks(t *testing.T) {
-	rec := httptest.NewRecorder()
-	enc := NewClientStreamEncoder(rec)
 	steps := []ir.StreamEvent{
 		{Kind: ir.EvStart, Model: "m"},
 		{Kind: ir.EvTextDelta, Text: "a"},
@@ -334,15 +520,7 @@ func TestClientStreamEncoderBlocks(t *testing.T) {
 		{Kind: ir.EvUsage, Usage: ir.Usage{InputTokens: 302, OutputTokens: 53, CacheReadTokens: 256}},
 		{Kind: ir.EvFinish, Finish: ir.FinishToolCalls},
 	}
-	for _, ev := range steps {
-		if err := enc.Emit(ev); err != nil {
-			t.Fatalf("Emit(%v): %v", ev, err)
-		}
-	}
-	if err := enc.Close(ir.FinishToolCalls); err != nil {
-		t.Fatal(err)
-	}
-	evs := parseSSE(t, rec.Body.String())
+	evs := runEncoder(t, steps, ir.FinishToolCalls)
 
 	wantSkeleton := []string{
 		"message_start",
@@ -355,28 +533,7 @@ func TestClientStreamEncoderBlocks(t *testing.T) {
 	if got := eventNames(evs, true); !equalsSeq(got, wantSkeleton) {
 		t.Fatalf("event chain = %v\nwant %v", got, wantSkeleton)
 	}
-
-	// block starts carry the right type, index and empty seed content
-	type blockStart struct {
-		Index        int `json:"index"`
-		ContentBlock struct {
-			Type string `json:"type"`
-			ID   string `json:"id"`
-			Name string `json:"name"`
-			Text string `json:"text"`
-			_    struct{}
-		} `json:"content_block"`
-	}
-	var starts []blockStart
-	for _, ev := range evs {
-		if ev.name == "content_block_start" {
-			var bs blockStart
-			if err := json.Unmarshal([]byte(ev.data), &bs); err != nil {
-				t.Fatal(err)
-			}
-			starts = append(starts, bs)
-		}
-	}
+	starts, ds, named := collect(t, evs)
 	if len(starts) != 4 {
 		t.Fatalf("block starts = %+v", starts)
 	}
@@ -386,279 +543,276 @@ func TestClientStreamEncoderBlocks(t *testing.T) {
 	if starts[1].ContentBlock.Type != "thinking" || starts[1].Index != 1 {
 		t.Fatalf("block 1 = %+v", starts[1])
 	}
-	if starts[2].ContentBlock.Type != "tool_use" || starts[2].ContentBlock.ID != "t0" ||
-		starts[2].ContentBlock.Name != "f" {
+	if starts[2].ContentBlock.Type != "tool_use" || starts[2].ContentBlock.ID != "t0" || starts[2].ContentBlock.Name != "f" {
 		t.Fatalf("block 2 = %+v", starts[2])
 	}
 	if starts[3].ContentBlock.Type != "text" || starts[3].Index != 3 {
 		t.Fatalf("block 3 = %+v", starts[3])
 	}
-
-	// deltas address the right block index and kind
-	type delta struct {
-		Index int `json:"index"`
-		Delta struct {
+	if len(ds) != 5 {
+		t.Fatalf("deltas = %+v", ds)
+	}
+	want := []blockDelta{
+		{Index: 0, Delta: struct {
 			Type        string `json:"type"`
 			Text        string `json:"text"`
 			Thinking    string `json:"thinking"`
 			PartialJSON string `json:"partial_json"`
-		} `json:"delta"`
+		}{Type: "text_delta", Text: "a"}},
+		{Index: 0, Delta: struct {
+			Type        string `json:"type"`
+			Text        string `json:"text"`
+			Thinking    string `json:"thinking"`
+			PartialJSON string `json:"partial_json"`
+		}{Type: "text_delta", Text: "b"}},
+		{Index: 1, Delta: struct {
+			Type        string `json:"type"`
+			Text        string `json:"text"`
+			Thinking    string `json:"thinking"`
+			PartialJSON string `json:"partial_json"`
+		}{Type: "thinking_delta", Thinking: "t"}},
+		{Index: 2, Delta: struct {
+			Type        string `json:"type"`
+			Text        string `json:"text"`
+			Thinking    string `json:"thinking"`
+			PartialJSON string `json:"partial_json"`
+		}{Type: "input_json_delta", PartialJSON: `{"x":`}},
+		{Index: 3, Delta: struct {
+			Type        string `json:"type"`
+			Text        string `json:"text"`
+			Thinking    string `json:"thinking"`
+			PartialJSON string `json:"partial_json"`
+		}{Type: "text_delta", Text: "c"}},
 	}
-	var ds []delta
-	for _, ev := range evs {
-		if ev.name == "content_block_delta" {
-			var d delta
-			if err := json.Unmarshal([]byte(ev.data), &d); err != nil {
-				t.Fatal(err)
-			}
-			ds = append(ds, d)
+	for i := range want {
+		if ds[i] != want[i] {
+			t.Fatalf("delta %d = %+v, want %+v", i, ds[i], want[i])
 		}
 	}
-	if len(ds) != 5 {
-		t.Fatalf("deltas = %+v", ds)
-	}
-	want := []struct {
-		index int
-		typ   string
-		text  string
-	}{
-		{0, "text_delta", "a"},
-		{0, "text_delta", "b"},
-		{1, "thinking_delta", "t"},
-		{2, "input_json_delta", `{"x":`},
-		{3, "text_delta", "c"},
-	}
-	for i, w := range want {
-		if ds[i].Index != w.index || ds[i].Delta.Type != w.typ {
-			t.Fatalf("delta %d = %+v, want index %d %s", i, ds[i], w.index, w.typ)
-		}
-		switch w.typ {
-		case "text_delta":
-			if ds[i].Delta.Text != w.text {
-				t.Fatalf("delta %d text = %q", i, ds[i].Delta.Text)
-			}
-		case "thinking_delta":
-			if ds[i].Delta.Thinking != w.text {
-				t.Fatalf("delta %d thinking = %q", i, ds[i].Delta.Thinking)
-			}
-		case "input_json_delta":
-			if ds[i].Delta.PartialJSON != w.text {
-				t.Fatalf("delta %d json = %q", i, ds[i].Delta.PartialJSON)
-			}
-		}
-	}
-
-	// message_delta: usage converted (302 IR input - 256 cache read = 46),
-	// stop_reason mapped, stop_sequence null; exactly one message_stop at the end.
-	var md struct {
-		Usage struct {
-			InputTokens          int64 `json:"input_tokens"`
-			CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
-			OutputTokens         int64 `json:"output_tokens"`
-		} `json:"usage"`
-		Delta struct {
-			StopReason   string  `json:"stop_reason"`
-			StopSequence *string `json:"stop_sequence"`
-		} `json:"delta"`
-	}
-	for _, ev := range evs {
-		if ev.name == "message_delta" {
-			if err := json.Unmarshal([]byte(ev.data), &md); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if md.Usage.InputTokens != 46 || md.Usage.CacheReadInputTokens != 256 || md.Usage.OutputTokens != 53 {
-		t.Fatalf("message_delta usage = %+v", md.Usage)
-	}
-	if md.Delta.StopReason != "tool_use" || md.Delta.StopSequence != nil {
-		t.Fatalf("message_delta stop = %+v", md.Delta)
-	}
-	if last := evs[len(evs)-1]; last.name != "message_stop" {
-		t.Fatalf("last event = %+v", last)
-	}
-}
-
-func TestClientStreamEncoderCloseOnly(t *testing.T) {
-	rec := httptest.NewRecorder()
-	enc := NewClientStreamEncoder(rec)
-	if err := enc.Close(ir.FinishStop); err != nil {
-		t.Fatal(err)
-	}
-	evs := parseSSE(t, rec.Body.String())
-	want := []string{"message_start", "message_delta", "message_stop"}
-	if got := eventNames(evs, false); !equalsSeq(got, want) {
-		t.Fatalf("event chain = %v, want %v", got, want)
-	}
-	var md struct {
-		Usage struct {
-			InputTokens  int64 `json:"input_tokens"`
-			OutputTokens int64 `json:"output_tokens"`
-		} `json:"usage"`
+	var delta struct {
+		Usage wireUsage `json:"usage"`
 		Delta struct {
 			StopReason string `json:"stop_reason"`
 		} `json:"delta"`
 	}
-	if err := json.Unmarshal([]byte(evs[1].data), &md); err != nil {
+	if err := json.Unmarshal(named["message_delta"], &delta); err != nil {
 		t.Fatal(err)
 	}
-	if md.Usage.InputTokens != 0 || md.Usage.OutputTokens != 0 || md.Delta.StopReason != "end_turn" {
-		t.Fatalf("message_delta = %+v", md)
+	// usage conversion: IR input includes cache read; anthropic's excludes it.
+	if delta.Usage.InputTokens != 46 || delta.Usage.CacheReadInputTokens != 256 || delta.Usage.OutputTokens != 53 ||
+		delta.Delta.StopReason != "tool_use" {
+		t.Fatalf("message_delta = %+v", delta)
 	}
 }
 
-func TestClientStreamEncoderError(t *testing.T) {
+func TestClientStreamEncoderWritesUsageThatArrivesAfterFinish(t *testing.T) {
+	// OpenAI-protocol upstreams send their usage chunk after the finish
+	// chunk: the finish event must not freeze usage at zero.
+	evs := runEncoder(t, []ir.StreamEvent{
+		{Kind: ir.EvStart, Model: "m"},
+		{Kind: ir.EvTextDelta, Text: "hi"},
+		{Kind: ir.EvFinish, Finish: ir.FinishStop},
+		{Kind: ir.EvUsage, Usage: ir.Usage{InputTokens: 12, OutputTokens: 3}},
+	}, ir.FinishStop)
+	_, _, named := collect(t, evs)
+	if named["message_delta"] == nil {
+		t.Fatalf("no message_delta: %+v", evs)
+	}
+	var delta struct {
+		Usage wireUsage `json:"usage"`
+		Delta struct {
+			StopReason string `json:"stop_reason"`
+		} `json:"delta"`
+	}
+	if err := json.Unmarshal(named["message_delta"], &delta); err != nil {
+		t.Fatal(err)
+	}
+	if delta.Usage != (wireUsage{InputTokens: 12, OutputTokens: 3}) || delta.Delta.StopReason != "end_turn" {
+		t.Fatalf("message_delta = %+v", delta)
+	}
+	// exactly one message_delta, then message_stop and nothing after it
+	names := eventNames(evs, false)
+	if strings.Count(strings.Join(names, "|"), "message_delta") != 1 || names[len(names)-1] != "message_stop" {
+		t.Fatalf("event chain = %v", names)
+	}
+}
+
+func TestClientStreamEncoderBuffersInterleavedToolCalls(t *testing.T) {
+	// Argument fragments of two parallel calls interleave and the second
+	// call completes first: each block must carry its own arguments, and
+	// blocks keep call order.
+	steps := []ir.StreamEvent{
+		{Kind: ir.EvStart, Model: "m"},
+		{Kind: ir.EvToolStart, ToolID: "call_A", ToolName: "alpha"},
+		{Kind: ir.EvToolStart, ToolID: "call_B", ToolName: "beta"},
+		{Kind: ir.EvToolDelta, ToolID: "call_A", Text: `{"x":1`},
+		{Kind: ir.EvToolDelta, ToolID: "call_B", Text: `{"y":2}`},
+		{Kind: ir.EvToolEnd, ToolID: "call_B"},
+		{Kind: ir.EvToolDelta, ToolID: "call_A", Text: `}`},
+		{Kind: ir.EvToolEnd, ToolID: "call_A"},
+	}
+	evs := runEncoder(t, steps, ir.FinishToolCalls)
+	starts, ds, named := collect(t, evs)
+	if len(starts) != 2 || starts[0].ContentBlock.ID != "call_A" || starts[1].ContentBlock.ID != "call_B" ||
+		starts[0].Index != 0 || starts[1].Index != 1 {
+		t.Fatalf("tool blocks = %+v", starts)
+	}
+	if len(ds) != 2 || ds[0].Index != 0 || ds[0].Delta.PartialJSON != `{"x":1}` || ds[1].Index != 1 || ds[1].Delta.PartialJSON != `{"y":2}` {
+		t.Fatalf("tool deltas = %+v", ds)
+	}
+	var delta struct {
+		Delta struct {
+			StopReason string `json:"stop_reason"`
+		} `json:"delta"`
+	}
+	if err := json.Unmarshal(named["message_delta"], &delta); err != nil || delta.Delta.StopReason != "tool_use" {
+		t.Fatalf("message_delta = %s (%v)", named["message_delta"], err)
+	}
+}
+
+func TestClientStreamEncoderToolCallEdgeCases(t *testing.T) {
+	// A call without an id gets one, a call without arguments gets {},
+	// and fragments nobody opened are ignored.
+	evs := runEncoder(t, []ir.StreamEvent{
+		{Kind: ir.EvStart, Model: "m"},
+		{Kind: ir.EvToolDelta, ToolID: "ghost", Text: `{"nope":true}`},
+		{Kind: ir.EvToolEnd, ToolID: "ghost"},
+		{Kind: ir.EvToolStart, ToolID: "", ToolName: "f"},
+		{Kind: ir.EvToolEnd, ToolID: ""},
+	}, ir.FinishToolCalls)
+	starts, ds, _ := collect(t, evs)
+	if len(starts) != 1 || !strings.HasPrefix(starts[0].ContentBlock.ID, "toolu_") || starts[0].ContentBlock.Name != "f" {
+		t.Fatalf("tool blocks = %+v", starts)
+	}
+	if len(ds) != 1 || ds[0].Delta.Type != "input_json_delta" || ds[0].Delta.PartialJSON != "{}" {
+		t.Fatalf("tool deltas = %+v", ds)
+	}
+}
+
+func TestClientStreamEncoderCloseOnly(t *testing.T) {
+	// A stream that produced nothing still ends as a well-formed message.
 	rec := httptest.NewRecorder()
 	enc := NewClientStreamEncoder(rec)
-	if err := enc.Emit(ir.StreamEvent{Kind: ir.EvError, ErrCode: ir.ErrInvalidKey, ErrMsg: "bad key", HTTPStatus: 401}); err != nil {
+	if err := enc.Close(ir.FinishStop); err != nil {
 		t.Fatal(err)
+	}
+	evs := splitSSE(t, rec.Body.String())
+	if got := eventNames(evs, false); !equalsSeq(got, []string{"message_start", "message_delta", "message_stop"}) {
+		t.Fatalf("event chain = %v", got)
+	}
+	var delta struct {
+		Usage wireUsage `json:"usage"`
+		Delta struct {
+			StopReason string `json:"stop_reason"`
+		} `json:"delta"`
+	}
+	if err := json.Unmarshal([]byte(evs[1].data), &delta); err != nil {
+		t.Fatal(err)
+	}
+	if delta.Usage != (wireUsage{}) || delta.Delta.StopReason != "end_turn" {
+		t.Fatalf("message_delta = %+v", delta)
+	}
+}
+
+func TestClientStreamEncoderErrorEndsTheMessage(t *testing.T) {
+	rec := httptest.NewRecorder()
+	enc := NewClientStreamEncoder(rec)
+	for _, ev := range []ir.StreamEvent{
+		{Kind: ir.EvStart, Model: "m"},
+		{Kind: ir.EvTextDelta, Text: "partial"},
+		{Kind: ir.EvError, ErrCode: ir.ErrUpstream, ErrMsg: "upstream said no", HTTPStatus: 529},
+	} {
+		if err := enc.Emit(ev); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := enc.Close(ir.FinishStop); err != nil {
 		t.Fatal(err)
 	}
-	evs := parseSSE(t, rec.Body.String())
-	want := []string{"message_start", "error", "message_stop"}
-	if got := eventNames(evs, false); !equalsSeq(got, want) {
-		t.Fatalf("event chain = %v, want %v (no message_delta after error)", got, want)
+	evs := splitSSE(t, rec.Body.String())
+	// The open block is closed, the error is reported, and Close adds
+	// neither message_delta nor message_stop: the message did not complete.
+	if got := eventNames(evs, false); !equalsSeq(got, []string{"message_start", "content_block_start", "content_block_delta", "content_block_stop", "error"}) {
+		t.Fatalf("event chain = %v", got)
 	}
-	var env struct {
+	var e struct {
+		Type  string `json:"type"`
 		Error struct {
 			Type    string `json:"type"`
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal([]byte(evs[1].data), &env); err != nil {
+	if err := json.Unmarshal([]byte(evs[len(evs)-1].data), &e); err != nil {
 		t.Fatal(err)
 	}
-	if env.Error.Type != "authentication_error" || env.Error.Message != "bad key" {
-		t.Fatalf("error event = %+v", env)
+	// An upstream 529 is reported to the client as 502 api_error unless the
+	// client would have seen 529 itself; here the status passes through.
+	if e.Type != "error" || e.Error.Message != "upstream said no" {
+		t.Fatalf("error event = %+v", e)
 	}
 }
 
-func TestClientStreamEncoderOrphanToolFragments(t *testing.T) {
-	rec := httptest.NewRecorder()
-	enc := NewClientStreamEncoder(rec)
-	// deltas with no matching open block are dropped, not mangled
-	if err := enc.Emit(ir.StreamEvent{Kind: ir.EvToolDelta, ToolID: "ghost", Text: "{}"}); err != nil {
-		t.Fatal(err)
+func TestClientStreamEncoderRefusal(t *testing.T) {
+	evs := runEncoder(t, []ir.StreamEvent{
+		{Kind: ir.EvStart, Model: "m"},
+		{Kind: ir.EvRefusalDelta, Text: "I cannot"},
+		{Kind: ir.EvRefusalDelta, Text: " help with that"},
+	}, ir.FinishContentFilter)
+	starts, ds, named := collect(t, evs)
+	if len(starts) != 1 || starts[0].ContentBlock.Type != "text" {
+		t.Fatalf("refusal must be a text block: %+v", starts)
 	}
-	if err := enc.Emit(ir.StreamEvent{Kind: ir.EvToolEnd, ToolID: "ghost"}); err != nil {
-		t.Fatal(err)
+	if len(ds) != 2 || ds[0].Delta.Type != "text_delta" || ds[1].Delta.Text != " help with that" {
+		t.Fatalf("deltas = %+v", ds)
 	}
-	if err := enc.Close(ir.FinishStop); err != nil {
-		t.Fatal(err)
+	var delta struct {
+		Delta struct {
+			StopReason string `json:"stop_reason"`
+		} `json:"delta"`
 	}
-	evs := parseSSE(t, rec.Body.String())
-	want := []string{"message_start", "message_delta", "message_stop"}
-	if got := eventNames(evs, false); !equalsSeq(got, want) {
-		t.Fatalf("event chain = %v, want %v", got, want)
+	if err := json.Unmarshal(named["message_delta"], &delta); err != nil || delta.Delta.StopReason != "refusal" {
+		t.Fatalf("message_delta = %s", named["message_delta"])
 	}
 }
-
-// ---- full pipeline: golden upstream SSE -> parser -> IR -> encoder ----
 
 func TestStreamPipelineGolden(t *testing.T) {
-	tests := []struct {
-		golden        string
-		wantText      string // joined text deltas ("" for the tools stream)
-		wantDeltas    int    // total content_block_delta events on the wire
-		wantUsageIn   int64
-		wantCacheRead int64
-		wantUsageOut  int64
-		wantStop      string
-	}{
-		{
-			golden:       "anth_stream.txt",
-			wantText:     "我是由TestLabs开发的AI助手TestBot，乐于用中文为你提供清晰、可靠的帮助。",
-			wantDeltas:   strings.Count(string(readGolden(t, "anth_stream.txt")), `"type":"content_block_delta"`),
-			wantUsageIn:  34,
-			wantUsageOut: 100,
-			wantStop:     "end_turn",
-		},
-		{
-			golden:        "anth_tools_stream.txt",
-			wantDeltas:    strings.Count(string(readGolden(t, "anth_tools_stream.txt")), `"type":"content_block_delta"`),
-			wantUsageIn:   46,
-			wantCacheRead: 256,
-			wantUsageOut:  53,
-			wantStop:      "tool_use",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.golden, func(t *testing.T) {
-			raw := string(readGolden(t, tt.golden))
-			evs := feedGoldenStream(t, tt.golden)
-			if len(evs) == 0 {
-				t.Fatal("parser produced no events")
+	// Upstream golden stream → parser → client encoder: the client sees the
+	// same message shape the upstream produced, with Anthropic usage
+	// semantics restored at the end.
+	for _, name := range []string{"anth_stream.txt", "anth_tools_stream.txt"} {
+		evs := feedGoldenStream(t, name)
+		rec := httptest.NewRecorder()
+		enc := NewClientStreamEncoder(rec)
+		finish := ir.FinishStop
+		for _, ev := range evs {
+			if ev.Kind == ir.EvFinish {
+				finish = ev.Finish
 			}
-
-			rec := httptest.NewRecorder()
-			enc := NewClientStreamEncoder(rec)
-			for _, ev := range evs {
-				if err := enc.Emit(ev); err != nil {
-					t.Fatalf("Emit(%+v): %v", ev, err)
-				}
-			}
-			finish := ir.FinishStop
-			for _, ev := range evs {
-				if ev.Kind == ir.EvFinish {
-					finish = ev.Finish
-				}
-			}
-			if err := enc.Close(finish); err != nil {
+			if err := enc.Emit(ev); err != nil {
 				t.Fatal(err)
 			}
-
-			out := parseSSE(t, rec.Body.String())
-			// the re-encoded chain must mirror the upstream skeleton exactly:
-			// message_start, per-block start/stop pairs, message_delta, message_stop
-			starts := strings.Count(raw, `"type":"content_block_start"`)
-			want := []string{"message_start"}
-			for i := 0; i < starts; i++ {
-				want = append(want, "content_block_start", "content_block_stop")
-			}
-			want = append(want, "message_delta", "message_stop")
-			if got := eventNames(out, true); !equalsSeq(got, want) {
-				t.Fatalf("event chain = %v\nwant %v", got, want)
-			}
-
-			deltas := 0
-			var md struct {
-				Usage struct {
-					InputTokens          int64 `json:"input_tokens"`
-					CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
-					OutputTokens         int64 `json:"output_tokens"`
-				} `json:"usage"`
-				Delta struct {
-					StopReason string `json:"stop_reason"`
-				} `json:"delta"`
-			}
-			for _, ev := range out {
-				if ev.name == "content_block_delta" {
-					deltas++
-				}
-				if ev.name == "message_delta" {
-					if err := json.Unmarshal([]byte(ev.data), &md); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			if deltas != tt.wantDeltas {
-				t.Fatalf("delta events = %d, want %d", deltas, tt.wantDeltas)
-			}
-			if md.Usage.InputTokens != tt.wantUsageIn || md.Usage.CacheReadInputTokens != tt.wantCacheRead ||
-				md.Usage.OutputTokens != tt.wantUsageOut {
-				t.Fatalf("message_delta usage = %+v (want in=%d read=%d out=%d)",
-					md.Usage, tt.wantUsageIn, tt.wantCacheRead, tt.wantUsageOut)
-			}
-			if md.Delta.StopReason != tt.wantStop {
-				t.Fatalf("stop_reason = %q, want %q", md.Delta.StopReason, tt.wantStop)
-			}
-			if tt.wantText != "" {
-				if got := joinKind(evs, ir.EvTextDelta); got != tt.wantText {
-					t.Fatalf("text = %q", got)
-				}
-			}
-		})
+		}
+		if err := enc.Close(finish); err != nil {
+			t.Fatal(err)
+		}
+		out := splitSSE(t, rec.Body.String())
+		in := splitSSE(t, string(readGolden(t, name)))
+		if got, want := eventNames(out, true), eventNames(in, true); !equalsSeq(got, want) {
+			t.Fatalf("%s: event chain = %v\nwant %v", name, got, want)
+		}
+		_, _, named := collect(t, out)
+		var delta struct {
+			Usage wireUsage `json:"usage"`
+			Delta struct {
+				StopReason string `json:"stop_reason"`
+			} `json:"delta"`
+		}
+		if err := json.Unmarshal(named["message_delta"], &delta); err != nil {
+			t.Fatal(err)
+		}
+		usage, _ := lastUsage(evs)
+		if delta.Usage != usageFromIR(usage) {
+			t.Fatalf("%s: client usage = %+v, upstream usage %+v (IR %+v)", name, delta.Usage, usageFromIR(usage), usage)
+		}
 	}
 }

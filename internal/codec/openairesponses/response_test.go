@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -17,6 +18,11 @@ func keySet(m map[string]any) map[string]bool {
 		s[k] = true
 	}
 	return s
+}
+
+// is reports deep equality of decoded JSON values.
+func is(got, want any) bool {
+	return reflect.DeepEqual(got, want)
 }
 
 func sameKeys(t *testing.T, what string, got, want map[string]any) {
@@ -145,6 +151,10 @@ func TestWriteClientResponsePlain(t *testing.T) {
 	if u["input_tokens"] != float64(34) || u["output_tokens"] != float64(114) || u["total_tokens"] != float64(148) {
 		t.Fatalf("usage = %v", u)
 	}
+	sameKeys(t, "usage", u, map[string]any{
+		"input_tokens": 0, "input_tokens_details": 0, "output_tokens": 0,
+		"output_tokens_details": 0, "total_tokens": 0,
+	})
 }
 
 func TestWriteClientResponseToolCallBeforeMessage(t *testing.T) {
@@ -203,29 +213,138 @@ func TestWriteClientResponseIncomplete(t *testing.T) {
 	}
 }
 
+// Usage carries the token breakdowns next to the three totals, in the key
+// set the sampled upstream emits.
+func TestWriteClientResponseUsageDetails(t *testing.T) {
+	_, env := writeResponse(t, ir.Response{
+		Model:        "test-model",
+		Content:      []ir.Part{{Type: ir.PartText, Text: "ok"}},
+		FinishReason: ir.FinishStop,
+		Usage:        ir.Usage{InputTokens: 302, OutputTokens: 47, CacheReadTokens: 256, ReasoningTokens: 8},
+	})
+	u := env["usage"].(map[string]any)
+	sameKeys(t, "usage", u, map[string]any{
+		"input_tokens": 0, "input_tokens_details": 0, "output_tokens": 0,
+		"output_tokens_details": 0, "total_tokens": 0,
+	})
+	in := u["input_tokens_details"].(map[string]any)
+	if len(in) != 1 || in["cached_tokens"] != float64(256) {
+		t.Fatalf("input_tokens_details = %v, want cached_tokens 256", in)
+	}
+	out := u["output_tokens_details"].(map[string]any)
+	if len(out) != 1 || out["reasoning_tokens"] != float64(8) {
+		t.Fatalf("output_tokens_details = %v, want reasoning_tokens 8", out)
+	}
+	if u["input_tokens"] != float64(302) || u["output_tokens"] != float64(47) || u["total_tokens"] != float64(349) {
+		t.Fatalf("usage totals = %v", u)
+	}
+
+	// A response without usage still carries both breakdowns, at zero.
+	_, env = writeResponse(t, ir.Response{Model: "m", FinishReason: ir.FinishStop})
+	u = env["usage"].(map[string]any)
+	if in := u["input_tokens_details"].(map[string]any); in["cached_tokens"] != float64(0) {
+		t.Fatalf("input_tokens_details = %v, want cached_tokens 0", in)
+	}
+	if out := u["output_tokens_details"].(map[string]any); out["reasoning_tokens"] != float64(0) {
+		t.Fatalf("output_tokens_details = %v, want reasoning_tokens 0", out)
+	}
+}
+
+// Refusals are content parts of the assistant message: the refusal text
+// travels in the "refusal" member, in the order the parts were produced.
+func TestWriteClientResponseRefusal(t *testing.T) {
+	_, env := writeResponse(t, ir.Response{
+		Model: "m",
+		Content: []ir.Part{
+			{Type: ir.PartThinking, Text: "hmm"},
+			{Type: ir.PartText, Text: "I can't help with"},
+			{Type: ir.PartRefusal, Text: "bypassing safety measures."},
+		},
+		FinishReason: ir.FinishStop,
+	})
+	out := env["output"].([]any)
+	if len(out) != 2 || out[0].(map[string]any)["type"] != "reasoning" || out[1].(map[string]any)["type"] != "message" {
+		t.Fatalf("output = %v", out)
+	}
+	content := out[1].(map[string]any)["content"].([]any)
+	if len(content) != 2 {
+		t.Fatalf("message content = %v", content)
+	}
+	sameKeys(t, "refusal part", content[1].(map[string]any), map[string]any{"type": 0, "refusal": 0})
+	if !is(content[1], map[string]any{"type": "refusal", "refusal": "bypassing safety measures."}) {
+		t.Fatalf("refusal part = %v", content[1])
+	}
+	if text := content[0].(map[string]any); text["type"] != "output_text" || text["text"] != "I can't help with" {
+		t.Fatalf("text part = %v", text)
+	}
+
+	_, env = writeResponse(t, ir.Response{
+		Model:        "m",
+		Content:      []ir.Part{{Type: ir.PartRefusal, Text: "no"}},
+		FinishReason: ir.FinishStop,
+	})
+	out = env["output"].([]any)
+	if len(out) != 1 || out[0].(map[string]any)["role"] != "assistant" {
+		t.Fatalf("output = %v", out)
+	}
+	content = out[0].(map[string]any)["content"].([]any)
+	if len(content) != 1 || !is(content[0], map[string]any{"type": "refusal", "refusal": "no"}) {
+		t.Fatalf("message content = %v", content)
+	}
+}
+
+// The error type follows the HTTP status; code is the IR kind, except for a
+// 404, which reports model_not_found.
 func TestWriteClientError(t *testing.T) {
-	rec := httptest.NewRecorder()
-	if err := WriteClientError(rec, http.StatusTooManyRequests, "rate_limited", "slow down"); err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		status   int
+		kind     string
+		wantType string
+		wantCode any
+	}{
+		{http.StatusBadRequest, "invalid_request", "invalid_request_error", "invalid_request"},
+		{http.StatusBadRequest, "", "invalid_request_error", nil},
+		{http.StatusUnauthorized, ir.ErrInvalidKey, "authentication_error", ir.ErrInvalidKey},
+		{http.StatusForbidden, ir.ErrInvalidKey, "permission_error", ir.ErrInvalidKey},
+		{http.StatusNotFound, ir.ErrNotFound, "invalid_request_error", "model_not_found"},
+		{http.StatusNotFound, "model_not_found", "invalid_request_error", "model_not_found"},
+		{http.StatusNotFound, "", "invalid_request_error", "model_not_found"},
+		{http.StatusRequestTimeout, ir.ErrUpstream, "request_timeout", ir.ErrUpstream},
+		{http.StatusRequestEntityTooLarge, "", "request_too_large", nil},
+		{http.StatusTooManyRequests, ir.ErrRateLimited, "rate_limit_error", ir.ErrRateLimited},
+		{http.StatusTooManyRequests, ir.ErrQuota, "rate_limit_error", ir.ErrQuota},
+		{http.StatusInternalServerError, ir.ErrUpstream, "server_error", ir.ErrUpstream},
+		{http.StatusBadGateway, "upstream_error", "server_error", "upstream_error"},
+		{http.StatusNotAcceptable, "", "invalid_request_error", nil},
 	}
-	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("status = %d", rec.Code)
-	}
-	var body struct {
-		Error struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-			Param   any    `json:"param"`
-			Code    any    `json:"code"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if body.Error.Message != "slow down" || body.Error.Type != "rate_limited" {
-		t.Fatalf("error envelope = %+v", body.Error)
-	}
-	if body.Error.Param != nil || body.Error.Code != nil {
-		t.Fatalf("param/code should be null: %+v", body.Error)
+	for _, tt := range tests {
+		rec := httptest.NewRecorder()
+		if err := WriteClientError(rec, tt.status, tt.kind, "slow down"); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != tt.status {
+			t.Fatalf("status %d: wrote %d", tt.status, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+			t.Fatalf("status %d: content-type = %q", tt.status, ct)
+		}
+		var body struct {
+			Error struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+				Param   any    `json:"param"`
+				Code    any    `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("status %d: %v", tt.status, err)
+		}
+		if body.Error.Message != "slow down" || body.Error.Type != tt.wantType || body.Error.Code != tt.wantCode {
+			t.Fatalf("status %d kind %q: error envelope = %+v, want type %q code %v",
+				tt.status, tt.kind, body.Error, tt.wantType, tt.wantCode)
+		}
+		if body.Error.Param != nil {
+			t.Fatalf("status %d: param should be null: %+v", tt.status, body.Error)
+		}
 	}
 }

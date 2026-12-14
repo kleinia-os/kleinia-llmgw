@@ -114,15 +114,17 @@ func TestSuspendAndAidBinding(t *testing.T) {
 		t.Errorf("FindKeyByAID(unknown) err = %v; want sql.ErrNoRows", err)
 	}
 
-	// Suspension: FindKey by secret and by AID both refuse a frozen key.
+	// Suspension: FindKey by secret refuses a frozen key; FindKeyByAID still
+	// resolves it and reports the hold, so an AID caller can be told apart
+	// from an identity that never had a key.
 	if err := s.SetKeySuspended("agentdemo", true); err != nil {
 		t.Fatalf("SetKeySuspended(true): %v", err)
 	}
 	if _, err := s.FindKey(k.Key); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("FindKey while suspended err = %v; want sql.ErrNoRows", err)
 	}
-	if _, err := s.FindKeyByAID("aid_12345678"); !errors.Is(err, sql.ErrNoRows) {
-		t.Errorf("FindKeyByAID while suspended err = %v; want sql.ErrNoRows", err)
+	if got, err := s.FindKeyByAID("aid_12345678"); err != nil || !got.Enabled || !got.Suspended {
+		t.Errorf("FindKeyByAID while suspended = %+v, %v; want enabled=true suspended=true", got, err)
 	}
 	ks, _ := s.ListKeys()
 	if len(ks) != 1 || !ks[0].Enabled || !ks[0].Suspended {
@@ -142,14 +144,22 @@ func TestSuspendAndAidBinding(t *testing.T) {
 	if err := s.SetKeySuspended("agentdemo", true); err == nil {
 		t.Error("SetKeySuspended on revoked key succeeded")
 	}
+	if got, err := s.FindKeyByAID("aid_12345678"); err != nil || got.Enabled || got.RevokedAt == "" {
+		t.Errorf("FindKeyByAID after revoke = %+v, %v; want enabled=false with revoked_at", got, err)
+	}
+
+	// An empty patch on a missing key is an error, not a silent success.
+	if err := s.UpdateKey("nosuchkey", nil, nil, nil, nil, nil); err == nil {
+		t.Error("UpdateKey with nothing to change on a missing key succeeded")
+	}
 
 	// AidWindows derives windows from attributed usage rows.
 	if err := s.InsertUsage(UsageRow{TS: time.Now().UTC().Format(time.RFC3339Nano),
 		AID: "aid_12345678", In: 40, Out: 10}); err != nil {
 		t.Fatalf("InsertUsage: %v", err)
 	}
-	rpm, tpm, daily, err := s.AidWindows("aid_12345678")
-	if err != nil || rpm != 1 || tpm != 50 || daily != 50 {
-		t.Errorf("AidWindows = %d,%d,%d err=%v; want 1,50,50", rpm, tpm, daily, err)
+	w, err := s.AidWindows("aid_12345678")
+	if err != nil || w.RPM != 1 || w.TPM != 50 || w.Daily != 50 || w.RPMResetsAt.IsZero() || w.DailyResetsAt.IsZero() {
+		t.Errorf("AidWindows = %+v err=%v; want 1/50/50 with reset times", w, err)
 	}
 }

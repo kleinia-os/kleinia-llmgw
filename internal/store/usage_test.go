@@ -62,8 +62,11 @@ func TestInsertAndRecentUsage(t *testing.T) {
 
 func TestKeyWindows(t *testing.T) {
 	s := mustOpen(t)
-	now := time.Now().UTC()
-	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	// A pinned clock mid-day keeps every fixture on one side of both the
+	// minute boundary and local midnight regardless of when the test runs.
+	now := time.Date(2026, 11, 29, 9, 30, 15, 0, time.Local)
+	s.now = func() time.Time { return now }
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 
 	type fixture struct {
 		ts      time.Time
@@ -98,24 +101,62 @@ func TestKeyWindows(t *testing.T) {
 	// A pre-midnight row exercises sub-second RFC3339Nano parsing in
 	// datetime(); fixture 5 also covers the yesterday boundary.
 
-	rpm, tpm, daily, err := s.KeyWindows(7)
+	w, err := s.KeyWindows(7)
 	if err != nil {
 		t.Fatalf("KeyWindows: %v", err)
 	}
-	if rpm != wantRPM {
-		t.Errorf("rpm = %d; want %d", rpm, wantRPM)
+	if w.RPM != wantRPM {
+		t.Errorf("rpm = %d; want %d", w.RPM, wantRPM)
 	}
-	if tpm != wantTPM {
-		t.Errorf("tpm = %d; want %d", tpm, wantTPM)
+	if w.TPM != wantTPM {
+		t.Errorf("tpm = %d; want %d", w.TPM, wantTPM)
 	}
-	if daily != wantDaily {
-		t.Errorf("dailyTokens = %d; want %d", daily, wantDaily)
+	if w.Daily != wantDaily {
+		t.Errorf("dailyTokens = %d; want %d", w.Daily, wantDaily)
+	}
+	// The minute windows free up when their oldest counted row ages out:
+	// the 20-second-old row for both, i.e. 40 seconds from now.
+	if want := now.Add(40 * time.Second); !w.RPMResetsAt.Equal(want) || !w.TPMResetsAt.Equal(want) {
+		t.Errorf("resets at %v / %v; want %v", w.RPMResetsAt, w.TPMResetsAt, want)
+	}
+	if want := dayStart.AddDate(0, 0, 1); !w.DailyResetsAt.Equal(want) {
+		t.Errorf("DailyResetsAt = %v; want next local midnight %v", w.DailyResetsAt, want)
 	}
 
 	// A key with no traffic gets zeroed windows, not an error.
-	rpm, tpm, daily, err = s.KeyWindows(4242)
-	if err != nil || rpm != 0 || tpm != 0 || daily != 0 {
-		t.Errorf("empty windows = %d/%d/%d err=%v; want zeros", rpm, tpm, daily, err)
+	w, err = s.KeyWindows(4242)
+	if err != nil || w.RPM != 0 || w.TPM != 0 || w.Daily != 0 || !w.RPMResetsAt.IsZero() {
+		t.Errorf("empty windows = %+v err=%v; want zeros", w, err)
+	}
+}
+
+func TestDataVersionTracksExternalWrites(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/state.db"
+	writer, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open writer: %v", err)
+	}
+	defer writer.Close()
+	reader, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open reader: %v", err)
+	}
+	defer reader.Close()
+	before, err := reader.DataVersion()
+	if err != nil {
+		t.Fatalf("DataVersion: %v", err)
+	}
+	if after, _ := reader.DataVersion(); after != before {
+		t.Fatalf("DataVersion changed across idle reads: %d -> %d", before, after)
+	}
+	if _, err := writer.AddSource(Source{Name: "svc", Type: "openai", BaseURL: "http://127.0.0.1:1/v1", APIKey: "k", Enabled: true},
+		[]ModelMapping{{Alias: "m", UpstreamModel: "m"}}); err != nil {
+		t.Fatalf("AddSource: %v", err)
+	}
+	after, err := reader.DataVersion()
+	if err != nil || after == before {
+		t.Errorf("DataVersion after an external commit = %d (err %v); want a change from %d", after, err, before)
 	}
 }
 
@@ -189,7 +230,9 @@ func TestSummarySince(t *testing.T) {
 
 func TestHistogramAndStats(t *testing.T) {
 	s := mustOpen(t)
-	now := time.Now().UTC()
+	// Bucketing is by UTC hour and day: a fixed mid-day anchor keeps all
+	// fixtures in one day bucket whatever the wall clock says.
+	now := time.Date(2026, 11, 29, 9, 30, 15, 0, time.UTC)
 	insert := func(offset time.Duration, key, model string, in, out, latency int64, status int) {
 		t.Helper()
 		ts := now.Add(offset).Format(time.RFC3339Nano)
