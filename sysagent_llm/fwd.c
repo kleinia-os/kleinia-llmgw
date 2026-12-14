@@ -249,18 +249,30 @@ static int dechunk(const char *src, size_t len, char **out, size_t *out_len,
 			goto bad;
 		memcpy(tmp, src + pos, slen);
 		tmp[slen] = '\0';
+		/* strtoul saturates at ULONG_MAX and sets ERANGE for an
+		 * out-of-range size (e.g. "ffffffffffffffff") */
+		errno = 0;
 		csize = strtoul(tmp, &endp, 16);
-		if (endp == tmp || (*endp != '\0' && *endp != ';'))
+		if (errno == ERANGE || endp == tmp ||
+		    (*endp != '\0' && *endp != ';'))
 			goto bad;
 		pos = (size_t)(eol - src) + 1;
 		if (csize == 0)
 			break;			/* last chunk (trailers ignored) */
-		if (pos + csize + 2 > len)
+		/* The chunk data and its CRLF must lie inside the buffered
+		 * input. Compared on the remaining bytes ("len - pos - 2"),
+		 * never as "pos + csize + 2": a hostile size near SIZE_MAX
+		 * would wrap such a sum and pass the check. The same goes for
+		 * a leading '-' (strtoul negates it without ERANGE), which is
+		 * caught here because no real input has that many bytes left. */
+		if (len - pos < 2 || csize > len - pos - 2)
 			goto bad;
-		if (olen + csize + 1 > cap) {
+		/* olen < cap always holds (one spare byte for the NUL), so
+		 * "cap - olen" cannot wrap; csize is bounded by len above */
+		if (csize >= cap - olen) {
 			char *nb;
 
-			while (olen + csize + 1 > cap)
+			while (csize >= cap - olen)
 				cap *= 2;
 			nb = realloc(buf, cap);
 			if (!nb) {

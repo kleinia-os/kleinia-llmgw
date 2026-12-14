@@ -31,7 +31,8 @@ $(TEST): test_fwd.c sysagent_llm.c fwd.c fwd.h Makefile
 test: $(TEST)
 	./$(TEST)
 
-# semi-integration vs a real llmgwd (builds it if bin/llmgwd is missing)
+# semi-integration vs a real llmgwd (test_e2e.sh builds it with the repo's
+# standard entry, just build, when build-out/llmgwd is missing)
 e2e: $(TEST)
 	./test_e2e.sh
 

@@ -33,7 +33,8 @@
 
 static int failures, checks;
 static pid_t stub_pid;
-static volatile int *stub_count;
+static volatile int *stub_count;	/* requests served so far */
+static volatile int *stub_usage_rows;	/* rows in the next /internal/usage reply */
 
 static void check(int cond, const char *fmt, ...)
 	__attribute__((format(printf, 2, 3)));
@@ -54,6 +55,54 @@ static void check(int cond, const char *fmt, ...)
 static int has(const char *hay, const char *needle)
 {
 	return strstr(hay, needle) != NULL;
+}
+
+/* number of non-overlapping occurrences of needle in hay */
+static int count_occ(const char *hay, const char *needle)
+{
+	int n = 0;
+	size_t l = strlen(needle);
+	const char *p;
+
+	for (p = strstr(hay, needle); p; p = strstr(p + l, needle))
+		n++;
+	return n;
+}
+
+/* string-aware bracket balance: 1 when s is one closed JSON document
+ * whose brackets all match and never sit inside an unterminated string */
+static int balanced(const char *s)
+{
+	int depth = 0, instr = 0;
+	char stack[64];
+
+	for (; *s; s++) {
+		if (instr) {
+			if (*s == '\\')
+				s++;	/* the escaped byte cannot close it */
+			else if (*s == '"')
+				instr = 0;
+			continue;
+		}
+		switch (*s) {
+		case '"':
+			instr = 1;
+			break;
+		case '{':
+		case '[':
+			if (depth == 64)
+				return 0;
+			stack[depth++] = *s;
+			break;
+		case '}':
+		case ']':
+			if (!depth ||
+			    stack[--depth] != (*s == '}' ? '{' : '['))
+				return 0;
+			break;
+		}
+	}
+	return depth == 0 && !instr;
 }
 
 /* ------------------------------------------------------------------ */
@@ -103,6 +152,76 @@ static void respond(int fd, int status, const char *reason, const char *ct,
 		    const char *body)
 {
 	respond_hdr(fd, status, reason, ct, NULL, NULL, body);
+}
+
+/* 200 response framing the given raw chunked body (size lines included) */
+static void respond_chunked_raw(int fd, const char *raw)
+{
+	static const char head[] =
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+		"Connection: close\r\n\r\n";
+
+	stub_write_all(fd, head, sizeof(head) - 1);
+	stub_write_all(fd, raw, strlen(raw));
+}
+
+/* ---- /internal/usage replies, shaped like llmgwd's ----
+ * llmgwd answers a map[string]any, which Go encodes with sorted keys, so
+ * "recent" is followed by "since" and must be located by name. The rows
+ * mirror store.UsageRow (about 340 bytes each). rows ==
+ * USAGE_ROWS_HUGE_AGGS swaps the aggregate maps for ones that alone exceed
+ * the agentfs cap. */
+#define USAGE_ROWS_HUGE_AGGS	(-1)
+
+#define USAGE_PREFIX \
+	"{\"by_aid\":{\"7\":{\"requests\":9}}," \
+	"\"by_key\":{\"opencode\":{\"requests\":9,\"in\":900,\"out\":450}}," \
+	"\"by_model\":{\"model-a\":{\"requests\":9}}," \
+	"\"by_source\":{\"primary\":{\"requests\":9}},\"recent\":["
+#define USAGE_SUFFIX "],\"since\":\"2026-11-29T00:00:00Z\"}"
+
+/* one call-log row, without its separator comma */
+static size_t usage_row(int i, char *buf, size_t cap)
+{
+	return (size_t)snprintf(buf, cap,
+		"{\"TS\":\"2026-11-20T10:00:00Z\",\"ReqID\":\"req_%04x\","
+		"\"KeyID\":1,\"KeyName\":\"opencode\",\"AID\":\"\","
+		"\"SourceID\":1,\"SourceName\":\"primary\","
+		"\"ClientFormat\":\"chat\",\"ModelAlias\":\"model-a\","
+		"\"UpstreamModel\":\"vendor/model-x\",\"In\":%d,\"Out\":%d,"
+		"\"CacheRead\":0,\"CacheWrite\":0,\"Reasoning\":%d,"
+		"\"Cost\":0.0012,\"LatencyMS\":%d,\"TTFTMS\":80,\"Stream\":true,"
+		"\"Status\":200,\"Degraded\":false,\"Estimated\":false}",
+		i, 100 + i, 50 + i, i % 7, 120 + i);
+}
+
+static const char *usage_reply(int rows)
+{
+	static char buf[64 * 1024];
+	size_t n = 0;
+	int i, nrows = rows == USAGE_ROWS_HUGE_AGGS ? 3 : rows;
+
+	if (rows == USAGE_ROWS_HUGE_AGGS) {
+		n += (size_t)snprintf(buf + n, sizeof(buf) - n,
+				      "{\"by_key\":{");
+		for (i = 0; i < 120; i++)
+			n += (size_t)snprintf(buf + n, sizeof(buf) - n,
+				"%s\"app-%03d\":{\"requests\":%d,\"in\":1000,\"out\":500}",
+				i ? "," : "", i, i);
+		n += (size_t)snprintf(buf + n, sizeof(buf) - n,
+				      "},\"recent\":[");
+	} else {
+		n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%s",
+				      USAGE_PREFIX);
+	}
+	for (i = 0; i < nrows; i++) {
+		if (i)
+			buf[n++] = ',';
+		n += usage_row(i, buf + n, sizeof(buf) - n);
+	}
+	n += (size_t)snprintf(buf + n, sizeof(buf) - n, "%s", USAGE_SUFFIX);
+	buf[n] = '\0';
+	return buf;
 }
 
 /* the id llmgw stamps on metered chat replies (req_ + 16 hex) */
@@ -216,6 +335,15 @@ static void stub_serve_conn(int fd)
 				"0\r\n\r\n";
 
 			stub_write_all(fd, chunked, sizeof(chunked) - 1);
+		} else if (!strcmp(path, "/chunk-ovf")) {
+			/* 2^64-1 declared size: strtoul saturates without
+			 * failing, so the decoder's length arithmetic must
+			 * reject it before any copy or growth step */
+			respond_chunked_raw(fd,
+				"ffffffffffffffff\r\nhello\r\n0\r\n\r\n");
+		} else if (!strcmp(path, "/chunk-neg")) {
+			/* strtoul() negates a leading '-' without ERANGE */
+			respond_chunked_raw(fd, "-1\r\nhello\r\n0\r\n\r\n");
 		} else if (!strcmp(path, "/echo")) {
 			char out[4096];
 			int n = 0;
@@ -262,15 +390,33 @@ static void stub_serve_conn(int fd)
 		} else if (!strcmp(path, "/v1/models")) {
 			respond(fd, 200, "OK", "application/json",
 				"{\"object\":\"list\",\"data\":[]}");
-		} else if (!strcmp(path, "/internal/usage")) {
+		} else if (!strcmp(path, "/internal/usage?recent=8")) {
+			/* the carrier must bound the row count itself */
 			if (stub_header(req, hdr_end, "x-kln-internal", v,
 					sizeof(v)) && v[0])
 				respond(fd, 200, "OK", "application/json",
-					"{\"since\":\"2026\",\"by_key\":{}}");
+					usage_reply(*stub_usage_rows));
 			else
 				respond(fd, 401, "Unauthorized",
 					"application/json",
 					"{\"error\":\"internal token required\"}");
+		} else if (!strcmp(path, "/rotate")) {
+			/* a gateway that recreated its shared secret: only the
+			 * current one is accepted */
+			if (stub_header(req, hdr_end, "x-kln-internal", v,
+					sizeof(v)) &&
+			    !strcmp(v, "tok-rotated-new"))
+				respond(fd, 200, "OK", "application/json",
+					"{\"ok\":true}");
+			else
+				respond(fd, 401, "Unauthorized",
+					"application/json",
+					"{\"error\":\"invalid_key\"}");
+		} else if (!strcmp(path, "/internal/usage")) {
+			/* hits any regression that drops the recent parameter */
+			respond(fd, 400, "Bad Request", "application/json",
+				"{\"error\":\"stub serves /internal/usage "
+				"only with ?recent=8\"}");
 		} else if (!strcmp(path, "/reqid")) {
 			respond_hdr(fd, 200, "OK", "application/json",
 				    "x-kln-req-id", STUB_REQ_ID,
@@ -366,6 +512,13 @@ static int stub_start(void)
 		return -1;
 	}
 	*stub_count = 0;
+	stub_usage_rows = mmap(NULL, sizeof(int), PROT_READ | PROT_WRITE,
+			       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (stub_usage_rows == MAP_FAILED) {
+		perror("mmap");
+		return -1;
+	}
+	*stub_usage_rows = 0;
 	stub_pid = fork();
 	if (stub_pid < 0) {
 		perror("fork");
@@ -439,6 +592,19 @@ static void suite_fwd(void)
 	      "GET /chunked: chunked body reassembled");
 	fwd_result_free(&r);
 
+	/* hostile loopback server: the size line must never reach the
+	 * length arithmetic as a wrapping value (a buggy decoder here
+	 * crashes this test process instead of printing FAIL) */
+	check(fwd_get("/chunk-ovf", 5000, &r) < 0 && r.status == 0 &&
+	      r.body == NULL && has(r.error, "malformed"),
+	      "GET /chunk-ovf: ffffffffffffffff chunk size rejected, no overflow");
+	fwd_result_free(&r);
+
+	check(fwd_get("/chunk-neg", 5000, &r) < 0 && r.status == 0 &&
+	      r.body == NULL && has(r.error, "malformed"),
+	      "GET /chunk-neg: negative chunk size rejected");
+	fwd_result_free(&r);
+
 	check(fwd_get("/status404", 5000, &r) == 0 && r.status == 404 &&
 	      has(r.body, "not found"),
 	      "GET /status404: error status + body surface");
@@ -495,6 +661,22 @@ static void suite_fwd(void)
 		      "GET /slow with 300ms timeout: recv timeout");
 		fwd_result_free(&r);
 		check(time(NULL) - t0 < 2, "timeout fired quickly");
+	}
+
+	printf("--- fwd: result contract on validation failure\n");
+	{
+		struct fwd_result e;
+
+		/* prefilled with garbage: a rejected request must still hand
+		 * back the zeroed result fwd.h promises (status 0, no stale
+		 * body pointer), plus the error text */
+		memset(&e, 0xa5, sizeof(e));
+		check(fwd_request("BAD METHOD", "127.0.0.1", stub_port, "/ok",
+				  NULL, 0, NULL, NULL, 0, 5000, &e) < 0 &&
+		      e.status == 0 && e.body == NULL && !e.req_id[0] &&
+		      e.error[0],
+		      "validation failure: result zeroed first (fwd.h contract)");
+		fwd_result_free(&e);
 	}
 
 	printf("--- fwd: header injection + validation\n");
@@ -808,6 +990,47 @@ static void suite_skills(void)
 	printf("--- skill handlers vs stub\n");
 	gw_to_stub(1);
 
+	/* llmgwd recreates its token file on every start.  A 401 with a
+	 * cached token the file no longer holds makes the carrier re-read the
+	 * file and repeat the request once; with an unchanged token the 401
+	 * is the gateway's answer and nothing is repeated. */
+	{
+		char path[] = "/tmp/sysagent_llm_rot_tokenXXXXXX";
+		struct fwd_result r;
+		int fd = mkstemp(path), c1;
+
+		check(fd >= 0, "mkstemp rotation token file");
+		write(fd, "tok-rotated-new\n", sizeof("tok-rotated-new\n") - 1);
+		close(fd);
+		memset(&gw, 0, sizeof(gw));
+		gw.port = stub_port;
+		strcpy(gw.token_file, path);
+		strcpy(gw.token, "tok-stale");
+		gw.token_loaded = 1;
+		c1 = *stub_count;
+		memset(&r, 0, sizeof(r));
+		n = gw_call("GET", "/rotate", NULL, NULL, 0, 0, &r);
+		check(n == 0 && r.status == 200 &&
+		      !strcmp(gw.token, "tok-rotated-new") &&
+		      *stub_count == c1 + 2,
+		      "rotated token: file re-read, request repeated once");
+		fwd_result_free(&r);
+
+		fd = open(path, O_WRONLY | O_TRUNC);
+		write(fd, "tok-stale\n", sizeof("tok-stale\n") - 1);
+		close(fd);
+		/* the cache already holds what the file holds */
+		strcpy(gw.token, "tok-stale");
+		c1 = *stub_count;
+		memset(&r, 0, sizeof(r));
+		n = gw_call("GET", "/rotate", NULL, NULL, 0, 0, &r);
+		check(n == 0 && r.status == 401 && *stub_count == c1 + 1,
+		      "unchanged token: 401 is final, no second request");
+		fwd_result_free(&r);
+		unlink(path);
+	}
+	gw_to_stub(1);
+
 	n = skill_health(out, sizeof(out), NULL, 0, 0);
 	check(n == (int)strlen("{\"ok\":true}") &&
 	      !strcmp(out, "{\"ok\":true}"), "health: verbatim body");
@@ -849,6 +1072,131 @@ static void suite_skills(void)
 	n = skill_chat(out, sizeof(out), "not json", 8, 0);
 	check(has(out, "invalid_request") && has(out, "\"gateway_status\":0"),
 	      "chat with non-JSON payload: local invalid_request");
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. usage reply trimming                                             */
+
+static void suite_usage_trim(void)
+{
+	char out[ACB_REQ_MAX];
+	struct fwd_result r;
+	const char *full;
+	int n;
+
+	printf("--- usage_trim_recent: direct\n");
+	memset(&r, 0, sizeof(r));
+
+	/* already within the cap: the body must come through untouched */
+	full = usage_reply(5);
+	r.body = strdup(full);
+	r.body_len = strlen(full);
+	usage_trim_recent(&r, ACB_REQ_MAX);
+	check(r.body_len == strlen(full) && !strcmp(r.body, full),
+	      "reply within the cap: body untouched (%zu bytes)",
+	      r.body_len);
+	free(r.body);
+
+	/* oversized: whole rows dropped from the tail of "recent", the
+	 * document itself left intact */
+	full = usage_reply(40);
+	r.body = strdup(full);
+	r.body_len = strlen(full);
+	usage_trim_recent(&r, ACB_REQ_MAX);
+	check(r.body_len < strlen(full) && balanced(r.body) &&
+	      r.body[r.body_len - 1] == '}' && has(r.body, "\"since\":"),
+	      "oversized usage reply: trimmed to valid JSON, tail members kept");
+	check(count_occ(r.body, "\"ReqID\":\"req_") > 0 &&
+	      count_occ(r.body, "\"ReqID\":\"req_") < 40,
+	      "trimmed reply keeps whole rows only (%d of 40 kept)",
+	      count_occ(r.body, "\"ReqID\":\"req_"));
+	free(r.body);
+
+	/* a stamped request id must reserve splice room: the trimmed body
+	 * stays under the reduced budget (equal row counts are fine — one
+	 * row is longer than the reserved room, the headroom just grows) */
+	{
+		int plain_rows, rid_rows;
+		size_t plain_len, rid_len;
+
+		full = usage_reply(40);
+		r.body = strdup(full);
+		r.body_len = strlen(full);
+		usage_trim_recent(&r, ACB_REQ_MAX);
+		plain_rows = count_occ(r.body, "\"ReqID\":\"req_");
+		plain_len = r.body_len;
+		free(r.body);
+
+		memset(&r, 0, sizeof(r));
+		strcpy(r.req_id, STUB_REQ_ID);
+		r.body = strdup(full);
+		r.body_len = strlen(full);
+		usage_trim_recent(&r, ACB_REQ_MAX);
+		rid_rows = count_occ(r.body, "\"ReqID\":\"req_");
+		rid_len = r.body_len;
+		check(rid_rows > 0 && rid_len <= plain_len &&
+		      rid_len <= ACB_REQ_MAX - 1 -
+		      strlen(",\"gateway_req_id\":\"\"") - strlen(STUB_REQ_ID) &&
+		      balanced(r.body),
+		      "stamped request id reserves splice room "
+		      "(%d rows, %zu bytes; without id %zu)",
+		      rid_rows, rid_len, plain_len);
+		free(r.body);
+	}
+
+	/* aggregates alone exceed the cap: no row count can fix it, so the
+	 * body must come through untouched for shape_reply() to turn it
+	 * into the agentfs_limit envelope */
+	full = usage_reply(USAGE_ROWS_HUGE_AGGS);
+	r.body = strdup(full);
+	r.body_len = strlen(full);
+	usage_trim_recent(&r, ACB_REQ_MAX);
+	check(r.body_len == strlen(full) && !strcmp(r.body, full),
+	      "aggregates alone exceed the cap: body left for the envelope");
+	free(r.body);
+
+	/* bodies the row scanner cannot vouch for stay untouched */
+	r.body = strdup("{\"pad\":\"");
+	r.body_len = strlen(r.body);
+	usage_trim_recent(&r, ACB_REQ_MAX);
+	check(r.body_len == 8 && !strcmp(r.body, "{\"pad\":\""),
+	      "unterminated document: untouched");
+	free(r.body);
+
+	{
+		static char big[8192];
+		size_t m = 0;
+
+		m += (size_t)snprintf(big + m, sizeof(big) - m, "{\"pad\":\"");
+		memset(big + m, 'x', 4200);
+		m += 4200;
+		m += (size_t)snprintf(big + m, sizeof(big) - m,
+				      "\",\"recent\":{\"not\":\"an array\"}}");
+		r.body = strdup(big);
+		r.body_len = m;
+		usage_trim_recent(&r, ACB_REQ_MAX);
+		check(r.body_len == m && !strcmp(r.body, big),
+		      "\"recent\" not an array: untouched");
+		free(r.body);
+	}
+
+	printf("--- skill_usage: trimming end-to-end vs the stub\n");
+	gw_to_stub(1);
+	*stub_usage_rows = 40;
+	n = skill_usage(out, sizeof(out), NULL, 0, 4242);
+	check(n > 0 && n < (int)sizeof(out) && balanced(out) &&
+	      has(out, "\"recent\":[") && has(out, "\"since\":"),
+	      "usage with 40 stub rows: reply fits and stays valid JSON");
+	check(count_occ(out, "\"ReqID\":\"req_") >= 1 &&
+	      count_occ(out, "\"ReqID\":\"req_") < 40,
+	      "end-to-end trim keeps %d whole rows of 40",
+	      count_occ(out, "\"ReqID\":\"req_"));
+
+	*stub_usage_rows = 0;
+	n = skill_usage(out, sizeof(out), NULL, 0, 4242);
+	check(n > 0 && has(out, "\"recent\":[]") && has(out, "\"since\":") &&
+	      !has(out, "gateway_status"),
+	      "usage with 0 rows: reply verbatim");
 }
 
 /* ------------------------------------------------------------------ */
@@ -940,6 +1288,7 @@ int main(int argc, char **argv)
 	suite_fwd();
 	suite_shape();
 	suite_skills();
+	suite_usage_trim();
 
 	stub_stop();
 	printf("%d checks, %d failures\n", checks, failures);

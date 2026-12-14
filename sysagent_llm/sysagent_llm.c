@@ -14,11 +14,15 @@
  *          replies have no headers), anything else comes back as
  *          {"error": {...}, "gateway_status": <code>[, "gateway_req_id"]},
  *          both correlating 1:1 with the gateway usage row
- *   usage   GET  {llmgw}/internal/usage        internal token required
+ *   usage   GET  {llmgw}/internal/usage?recent=8
+ *                                     internal token required; asks the
+ *          gateway for the 8 most recent call-log rows
  *   health  GET  {llmgw}/healthz               reply = body verbatim
  *
  * Every forwarded request carries:
- *   x-kln-internal: <token>  shared secret, read once from --token-file
+ *   x-kln-internal: <token>  shared secret from --token-file; read again
+ *                         (and the call repeated once) when the gateway
+ *                         rejects it: llmgwd recreates the file on start
  *   x-kln-aid: <caller_aid>  from struct acb_recv (0 = unattached
  *                            caller, header omitted)
  *   x-kln-agent: sys.llm-caller
@@ -27,11 +31,15 @@
  *
  * agentfs replies are capped at ACB_REQ_MAX (4096) by the UAPI, so a
  * larger gateway response is returned as a JSON error envelope
- * ("agentfs_limit") instead of a silently truncated body.
+ * ("agentfs_limit") instead of a silently truncated body. The usage reply
+ * is the one exception: it also carries the gateway's aggregate maps, so it
+ * is cut at row boundaries — whole rows dropped from the tail of its
+ * "recent" array — until it fits (usage_trim_recent()); only when even an
+ * empty array leaves it too large does it become the envelope.
  *
  * Usage:
  *   sysagent_llm [--llmgw http://127.0.0.1:8484]
- *                [--token-file /run/kleinia/llmgw-internal.token]
+ *                [--token-file /run/kleinia/llmgw/internal.token]
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -52,7 +60,7 @@
 #define AGENT_NAME		"sys.llm"
 #define GW_HOST			"127.0.0.1"	/* enforced, loopback only */
 #define DEFAULT_LLMGW		"http://127.0.0.1:8484"
-#define DEFAULT_TOKEN_FILE	"/run/kleinia/llmgw-internal.token"
+#define DEFAULT_TOKEN_FILE	"/run/kleinia/llmgw/internal.token"
 #define GW_CALLER_LABEL		"sys.llm-caller"
 #define GW_TIMEOUT_MS		(30 * 1000)	/* per request, SO_RCVTIMEO */
 #define CHAT_CTYPE		"application/json"
@@ -198,7 +206,7 @@ static int gw_parse_base(const char *url)
 	return 0;
 }
 
-/* Read the shared secret once and cache it.  A trailing newline is
+/* Read the shared secret and cache it.  A trailing newline is
  * trimmed; llmgwd-created token files have none, and a newline can
  * never be part of an HTTP header value.  Warn (but continue) when the
  * file is not 0600.  Retried on the next invoke until it succeeds, so
@@ -280,13 +288,18 @@ static void token_ensure(void)
 /* ------------------------------------------------------------------ */
 /* gateway call                                                        */
 
+/* llmgwd creates a fresh shared secret every time it starts (the token file
+ * lives in a runtime directory), so a 401 on the internal credential may
+ * only mean the gateway was restarted since the token was cached.  The file
+ * is read again and the request repeated once when the secret changed; a
+ * 401 with the current secret is the gateway's real answer. */
 static int gw_call(const char *method, const char *path, const char *ctype,
 		   const void *body, size_t body_len,
 		   unsigned long long caller_aid, struct fwd_result *res)
 {
 	const char *hn[5], *hv[5];
-	char aidbuf[32];
-	int n = 0;
+	char aidbuf[32], prev[sizeof(gw.token)];
+	int n = 0, rc;
 
 	token_ensure();
 	if (gw.token[0]) {
@@ -308,6 +321,18 @@ static int gw_call(const char *method, const char *path, const char *ctype,
 		hv[n] = ctype;
 		n++;
 	}
+	rc = fwd_request(method, GW_HOST, gw.port, path, body, body_len,
+			 hn, hv, n, GW_TIMEOUT_MS, res);
+	if (rc != 0 || res->status != 401 || !gw.token_loaded)
+		return rc;
+	memcpy(prev, gw.token, sizeof(prev));
+	gw.token_loaded = 0;
+	token_ensure();
+	if (!gw.token_loaded || !strcmp(prev, gw.token))
+		return rc;
+	/* a token was sent, so x-kln-internal is the first header */
+	hv[0] = gw.token;
+	fwd_result_free(res);
 	return fwd_request(method, GW_HOST, gw.port, path, body, body_len,
 			   hn, hv, n, GW_TIMEOUT_MS, res);
 }
@@ -315,12 +340,20 @@ static int gw_call(const char *method, const char *path, const char *ctype,
 /* ------------------------------------------------------------------ */
 /* reply shaping                                                       */
 
+/* ,"gateway_req_id":"<x-kln-req-id>" as rendered by rid_suffix(); sized
+ * for the longest request id the fwd layer keeps, so the fragment can
+ * never be cut short (a truncated fragment would leave the reply's JSON
+ * string unterminated) */
+#define RID_SUFFIX_MAX \
+	(sizeof(",\"gateway_req_id\":\"\"") + \
+	 sizeof(((struct fwd_result *)0)->req_id))
+
 /* Build the ,"gateway_req_id":"req_..." fragment spliced into JSON reply
  * objects whenever the gateway stamped a request id on its response. The
- * value correlates the agentfs reply with the gateway usage row — audit
- * log, journald line and (G1) cnode llm_call segment all share it. Empty
- * when the gateway sent no id (transport failure, or an endpoint that
- * writes no usage row, e.g. models/usage/health). */
+ * value correlates the agentfs reply with the gateway usage row: the
+ * gateway's audit-log line carries the same id. Empty when the gateway
+ * sent no id (transport failure, or an endpoint that writes no usage row,
+ * e.g. models/usage/health). */
 static void rid_suffix(const struct fwd_result *res, char *out, size_t cap)
 {
 	out[0] = '\0';
@@ -328,7 +361,10 @@ static void rid_suffix(const struct fwd_result *res, char *out, size_t cap)
 		snprintf(out, cap, ",\"gateway_req_id\":\"%s\"", res->req_id);
 }
 
-/* Shape one gateway exchange into an agentfs reply (cap = ACB_REQ_MAX):
+/* Shape one gateway exchange into an agentfs reply (cap = ACB_REQ_MAX).
+ * A document is only ever returned whole: whenever the splices below would
+ * not fit, the reply degrades to an error envelope instead of being cut
+ * inside its JSON.
  *   transport failure          {"error":{"type":"gateway_unreachable",...},
  *                               "gateway_status":0}
  *   2xx JSON object, fits      body + "gateway_req_id" spliced in when the
@@ -344,12 +380,14 @@ static void rid_suffix(const struct fwd_result *res, char *out, size_t cap)
  *   2xx, too big               {"error":{"type":"agentfs_limit",...},
  *                               "gateway_status":<code>[,gateway_req_id]}
  *   non-2xx JSON object body   body + "gateway_status"[,gateway_req_id]
+ *                               when that fits, else the agentfs_limit
+ *                               envelope
  *   non-2xx anything else      {"error":{"message":...},
  *                               "gateway_status":N[,gateway_req_id]}
  */
 static int shape_reply(const struct fwd_result *res, char *out, size_t cap)
 {
-	char rid[64];
+	char rid[RID_SUFFIX_MAX];
 
 	rid_suffix(res, rid, sizeof(rid));
 
@@ -419,7 +457,8 @@ static int shape_reply(const struct fwd_result *res, char *out, size_t cap)
 		const char *b = res->body ? res->body : "";
 		size_t blen = res->body ? res->body_len : 0;
 		size_t s = 0, e = blen;
-		int is_obj, empty_obj, fits;
+		int is_obj, empty_obj, fits, tl;
+		char tail[32 + RID_SUFFIX_MAX];
 
 		while (s < e && (b[s] == ' ' || b[s] == '\t' ||
 				 b[s] == '\r' || b[s] == '\n'))
@@ -430,19 +469,22 @@ static int shape_reply(const struct fwd_result *res, char *out, size_t cap)
 
 		empty_obj = (e == s + 2 && b[s] == '{' && b[s + 1] == '}');
 		is_obj = (e > s + 2 && b[s] == '{' && b[e - 1] == '}');
-		fits = is_obj && (e - s) + 32 < cap;
+
+		/* ,"gateway_status":N[,"gateway_req_id":"..."]} — rendered
+		 * on its own first, so the fit test below is exact: the
+		 * document is either completed or handed to the agentfs_limit
+		 * envelope, never cut part-way through the tail */
+		tl = snprintf(tail, sizeof(tail), ",\"gateway_status\":%d%s}",
+			      res->status, rid);
+		fits = is_obj && (e - s) - 1 + (size_t)tl < cap;
 
 		if (fits) {
 			/* {"error": ...} -> {"error": ...,"gateway_status":N} */
 			size_t inner = e - s - 1;	/* without closing '}' */
-			int n;
 
 			memcpy(out, b + s, inner);	/* '{' ... inner */
-			n = (int)inner;
-			n += snprintfc(out + n, cap - (size_t)n,
-				       ",\"gateway_status\":%d%s}",
-				       res->status, rid);
-			return n;
+			memcpy(out + inner, tail, (size_t)tl + 1);
+			return (int)(inner + (size_t)tl);
 		}
 		if (empty_obj)
 			/* "{}" has nothing to splice onto */
@@ -469,6 +511,192 @@ static int shape_reply(const struct fwd_result *res, char *out, size_t cap)
 					 ebuf, res->status, rid);
 		}
 	}
+}
+
+/* ------------------------------------------------------------------ */
+/* usage reply trimming                                                */
+
+/* call-log rows asked from the gateway (?recent=N). The reply also carries
+ * the aggregate maps, so it can still outgrow the agentfs cap and is then
+ * cut at row boundaries by usage_trim_recent(). */
+#define USAGE_RECENT_ROWS	"8"
+#define USAGE_RECENT_KEY	"recent"
+
+static int json_is_ws(char c)
+{
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+/* Skip the JSON string opening at s[i] (the quote); returns the index
+ * just past its closing quote, or (size_t)-1 when the range ends inside
+ * the string. */
+static size_t json_skip_string(const char *s, size_t len, size_t i)
+{
+	for (i++; i < len; i++) {
+		if (s[i] == '\\')
+			i++;		/* the escaped byte cannot close it */
+		else if (s[i] == '"')
+			return i + 1;
+	}
+	return (size_t)-1;
+}
+
+/* Skip the JSON value starting at s[i]; returns the index just past it,
+ * or (size_t)-1 when the range ends inside it. Bare tokens (numbers,
+ * true/false/null) end at the next delimiter. */
+static size_t json_skip_value(const char *s, size_t len, size_t i)
+{
+	size_t depth = 0;
+
+	if (i >= len)
+		return (size_t)-1;
+	if (s[i] == '"')
+		return json_skip_string(s, len, i);
+	if (s[i] != '{' && s[i] != '[') {
+		while (i < len && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
+		       !json_is_ws(s[i]))
+			i++;
+		return i;
+	}
+	for (; i < len; i++) {
+		if (s[i] == '"') {
+			i = json_skip_string(s, len, i);
+			if (i == (size_t)-1)
+				return i;
+			i--;		/* the loop's i++ resumes past the quote */
+		} else if (s[i] == '{' || s[i] == '[') {
+			depth++;
+		} else if (s[i] == '}' || s[i] == ']') {
+			if (--depth == 0)
+				return i + 1;
+		}
+	}
+	return (size_t)-1;
+}
+
+/* Locate the top-level member named key whose value is an array in the
+ * JSON object body[0..len): *arr_start receives the index of '[' and
+ * *arr_end that of the matching ']'. Returns 0 when found, -1 otherwise
+ * (not an object, no such member, value of another type, nesting left
+ * open). */
+static int json_find_array(const char *body, size_t len, const char *key,
+			   size_t *arr_start, size_t *arr_end)
+{
+	size_t klen = strlen(key), s = 0, e = len, i;
+
+	while (s < e && json_is_ws(body[s]))
+		s++;
+	while (e > s && json_is_ws(body[e - 1]))
+		e--;
+	if (e - s < 2 || body[s] != '{' || body[e - 1] != '}')
+		return -1;
+	i = s + 1;
+	for (;;) {
+		size_t ks, ke, vs, ve;
+
+		while (i < e && json_is_ws(body[i]))
+			i++;
+		if (i >= e || body[i] != '"')
+			return -1;	/* closed object: no such member */
+		ks = i;
+		ke = json_skip_string(body, e, i);
+		if (ke == (size_t)-1)
+			return -1;
+		i = ke;
+		while (i < e && json_is_ws(body[i]))
+			i++;
+		if (i >= e || body[i] != ':')
+			return -1;
+		i++;
+		while (i < e && json_is_ws(body[i]))
+			i++;
+		vs = i;
+		ve = json_skip_value(body, e, i);
+		if (ve == (size_t)-1)
+			return -1;
+		if (ke - ks == klen + 2 && !memcmp(body + ks + 1, key, klen)) {
+			if (body[vs] != '[')
+				return -1;
+			*arr_start = vs;
+			*arr_end = ve - 1;
+			return 0;
+		}
+		i = ve;
+		while (i < e && json_is_ws(body[i]))
+			i++;
+		if (i >= e || body[i] != ',')
+			return -1;	/* closed object: no such member */
+		i++;
+	}
+}
+
+/* Make an oversized 2xx usage reply fit the agentfs reply cap by dropping
+ * whole rows from the tail of its top-level "recent" array. The document
+ * is cut only at a row boundary — the bytes up to the end of the last
+ * kept row, then the closing bracket and everything after it — so it stays
+ * the same JSON object with a shorter array; nothing is ever cut inside a
+ * row or inside JSON syntax. res->body is shortened in place. It is left
+ * untouched when it already fits, has no such array, is malformed, or
+ * stays too large even with an empty array; shape_reply() then reports
+ * agentfs_limit for it. */
+static void usage_trim_recent(struct fwd_result *res, size_t cap)
+{
+	size_t len = res->body_len, budget = cap - 1, arr_start, arr_end;
+	size_t *ends = NULL, n = 0, acap = 0, i, suffix_len, keep, cut;
+	char *b = res->body;
+
+	if (!b)
+		return;
+	/* room shape_reply() needs to splice gateway_req_id into the object */
+	if (res->req_id[0])
+		budget -= strlen(",\"gateway_req_id\":\"\"") + strlen(res->req_id);
+	if (len <= budget)
+		return;
+	if (json_find_array(b, len, USAGE_RECENT_KEY, &arr_start, &arr_end) < 0)
+		return;
+	suffix_len = len - arr_end;	/* ']' and the rest of the document */
+	i = arr_start + 1;
+	for (;;) {
+		size_t ve;
+
+		while (i < arr_end && json_is_ws(b[i]))
+			i++;
+		if (i >= arr_end)
+			break;		/* last row recorded */
+		ve = json_skip_value(b, arr_end, i);
+		if (ve == (size_t)-1)
+			goto out;	/* malformed row: leave the body alone */
+		i = ve;
+		while (i < arr_end && json_is_ws(b[i]))
+			i++;
+		if (i < arr_end && b[i] != ',')
+			goto out;
+		if (n == acap) {
+			size_t *ne;
+
+			acap = acap ? acap * 2 : 64;
+			ne = realloc(ends, acap * sizeof(*ends));
+			if (!ne)
+				goto out;
+			ends = ne;
+		}
+		ends[n++] = i;	/* end of the row: its comma, or the bracket */
+		if (i >= arr_end)
+			break;
+		i++;			/* past the comma */
+	}
+	/* longest prefix of rows whose document still fits the budget */
+	keep = n;
+	while (keep > 0 && ends[keep - 1] + suffix_len > budget)
+		keep--;
+	cut = keep ? ends[keep - 1] : arr_start + 1;
+	if (cut + suffix_len > budget)
+		goto out;	/* not even an empty array fits */
+	memmove(b + cut, b + arr_end, suffix_len);
+	res->body_len = cut + suffix_len;
+	b[res->body_len] = '\0';
+out:
+	free(ends);
 }
 
 /* ------------------------------------------------------------------ */
@@ -520,7 +748,10 @@ static int skill_usage(char *out, size_t cap, const char *payload,
 
 	(void)payload;
 	(void)plen;
-	gw_call("GET", "/internal/usage", NULL, NULL, 0, aid, &res);
+	gw_call("GET", "/internal/usage?recent=" USAGE_RECENT_ROWS, NULL, NULL,
+		0, aid, &res);
+	if (res.status >= 200 && res.status < 300)
+		usage_trim_recent(&res, cap);
 	n = shape_reply(&res, out, cap);
 	fwd_result_free(&res);
 	return n;
@@ -610,11 +841,14 @@ int main(int argc, char **argv)
 		perror("agent_attach");
 		return 1;
 	}
+	/* every skill must be registered: a carrier that silently serves
+	 * only some of them is a misconfigured agent, not a degraded one */
 	for (i = 0; skills[i].name; i++)
-		if (agent_add_skill(afd, skills[i].name, skills[i].schema) < 0)
-			fprintf(stderr,
-				"[sysagent_llm] warning: add_skill %s: %s\n",
+		if (agent_add_skill(afd, skills[i].name, skills[i].schema) < 0) {
+			fprintf(stderr, "[sysagent_llm] add_skill %s: %s\n",
 				skills[i].name, strerror(errno));
+			return 1;
+		}
 
 	token_ensure();	/* warm the cache; non-fatal when llmgwd is late */
 
@@ -626,10 +860,21 @@ int main(int argc, char **argv)
 	for (;;) {
 		struct acb_recv r;
 
+		/* a failing poll or a broken agent fd ends the carrier with a
+		 * non-zero status, so the service manager's restart policy
+		 * brings it back instead of leaving a dead agent behind */
 		if (poll(&pfd, 1, -1) < 0) {
 			if (errno == EINTR)
 				continue;
-			break;
+			fprintf(stderr, "[sysagent_llm] poll: %s\n",
+				strerror(errno));
+			return 1;
+		}
+		if (pfd.revents & (POLLERR | POLLNVAL)) {
+			fprintf(stderr,
+				"[sysagent_llm] agent fd unusable (revents %#x)\n",
+				(unsigned)pfd.revents);
+			return 1;
 		}
 		while (agent_recv_request(afd, &r) == 0) {
 			int n = -1;
